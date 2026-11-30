@@ -78,5 +78,42 @@ locals {
     static_observation   = 140
     better_auth_rate     = 150
     host_path_rate       = 160 # one per entry, 160 to 169
+
+    # Read guard, 200 to 209 reserved.
+    read_guard_own             = 200
+    read_guard_crawler         = 201
+    read_guard_script_shape    = 202
+    read_guard_browser_headers = 203
+    read_guard_volume          = 204
+    read_guard_speed           = 205
   }
+
+  # Read guard (variables.tf "Read guard"). Every piece hangs on read_guard_enabled, which reads no sensitive
+  # input, so it can drive for_each.
+  read_guard_enabled         = var.read_guard_host != null
+  read_guard_own_enabled     = local.read_guard_enabled && var.read_guard_own_header_name != null
+  read_guard_crawler_enabled = local.read_guard_enabled && length(var.read_guard_crawler_lists) > 0
+  read_guard_speed_enabled   = local.read_guard_enabled && var.read_guard_speed_limit != null
+  read_guard_verified_label  = "readguard:crawler:verified"
+
+  # One address set per crawler list and address family, keyed "<list>-ipv4" / "<list>-ipv6".
+  read_guard_crawler_sets = {
+    for pair in setproduct(keys(var.read_guard_crawler_lists), ["ipv4", "ipv6"]) : "${pair[0]}-${pair[1]}" => {
+      list        = pair[0]
+      family      = pair[1]
+      version     = upper(pair[1])
+      agent_regex = var.read_guard_crawler_lists[pair[0]]
+    } if local.read_guard_enabled
+  }
+
+  read_guard_blocked_crawler_regex = length(var.read_guard_blocked_crawler_names) > 0 ? join("|", [for crawler in var.read_guard_blocked_crawler_names : replace(crawler, ".", "\\.")]) : null
+
+  # The directory's profile page, /perfil/<slug> with or without the closing slash.
+  read_guard_profile_page_regex = "^/perfil/[^/]+/?$"
+  # A profile page, the profile list API, or one profile from the API.
+  read_guard_profile_read_regex = "^/perfil/[^/]+/?$|^/api/v1/profiles(/[^/]+)?$"
+  # A browser's user agent: Mozilla/ first and a browser engine token. Matched after lowercasing.
+  read_guard_browser_agent_regex = "^mozilla/.*(chrome|safari|firefox|edg|opr)/"
+  # Words that put a browser-like user agent outside "a browser that names no crawler".
+  read_guard_crawler_word_regex = "bot|crawl|spider|scrap|fetch|archiv|externalhit|-user|google|lighthouse|headless"
 }

@@ -20,6 +20,27 @@ output "probe_ban_ip_sets" {
   } : null
 }
 
+output "read_guard" {
+  description = "The read guard as { host, own_rule, verified_label, crawler_sets = { <list> = { ipv4 = { arn, id, name }, ipv6 = { ... } } }, volume_sets = { ipv4 = { arn, id, name }, ipv6 = { ... } } }, or null when read_guard_host is null. own_rule is null when ReadGuardOwn is not created. In the firewall log the label appears with the ACL's namespace in front, awswaf:<account>:webacl:<name>:<verified_label>."
+  value = local.read_guard_enabled ? {
+    host           = var.read_guard_host
+    own_rule       = local.read_guard_own_enabled ? "ReadGuardOwn" : null
+    verified_label = local.read_guard_verified_label
+    crawler_sets = {
+      for list in keys(var.read_guard_crawler_lists) : list => {
+        for family in ["ipv4", "ipv6"] : family => {
+          arn  = aws_wafv2_ip_set.read_guard_crawler["${list}-${family}"].arn
+          id   = aws_wafv2_ip_set.read_guard_crawler["${list}-${family}"].id
+          name = aws_wafv2_ip_set.read_guard_crawler["${list}-${family}"].name
+        }
+      }
+    }
+    volume_sets = {
+      for family, set in aws_wafv2_ip_set.read_guard_volume : family => { arn = set.arn, id = set.id, name = set.name }
+    }
+  } : null
+}
+
 output "rule_actions" {
   description = "Rule name to action mode for plan review. omitted means the rule is not created."
   value = merge({
@@ -39,5 +60,11 @@ output "rule_actions" {
     SoftDynamicRate                       = var.soft_rate_action
     StaticObservationRate                 = "count"
     RateLimitBetterAuth                   = var.better_auth_rate_enabled ? var.better_auth_rate_action : "omitted"
+    ReadGuardOwn                          = local.read_guard_own_enabled ? "allow" : "omitted"
+    ReadGuardCrawler                      = local.read_guard_crawler_enabled ? "count" : "omitted"
+    ReadGuardScriptShape                  = local.read_guard_enabled ? var.read_guard_actions.script_shape : "omitted"
+    ReadGuardBrowserHeaders               = local.read_guard_enabled ? var.read_guard_actions.browser_headers : "omitted"
+    ReadGuardVolume                       = local.read_guard_enabled ? var.read_guard_actions.volume : "omitted"
+    ReadGuardSpeed                        = local.read_guard_speed_enabled ? var.read_guard_actions.speed : "omitted"
   }, { for entry in var.host_ip_allowlists : "BlockHost-${entry.name}-UnlistedIPs" => "block" }, { for entry in var.host_path_rate_limits : "RateLimit-${entry.name}" => entry.action }, { for entry in var.label_blocks : "LabelBlock-${entry.name}" => "block" }, { for entry in var.label_blocks : "LabelBlockExempt-${entry.name}" => "count" if length(entry.except_hosts) > 0 })
 }

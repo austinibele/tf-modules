@@ -541,6 +541,168 @@ variable "host_path_rate_limits" {
 }
 
 # -----------------------------------------------------------------------------
+# Read guard: six rules (priorities 200 to 205) and 20 address sets that watch
+# how many directory pages each client reads on one host. Off unless
+# read_guard_host is set. ReadGuardOwn allows the site's own build;
+# ReadGuardCrawler only counts and labels; the other four count or block by
+# read_guard_actions, and block with read_guard_block_status_code.
+# -----------------------------------------------------------------------------
+
+variable "read_guard_host" {
+  description = "The one host the read guard watches, matched exactly after lowercasing. Null (default) creates none of its rules or address sets."
+  type        = string
+  default     = null
+
+  # The host is matched exactly, as in host_ip_allowlists: a partial host would count or block the other sites on the ACL.
+  validation {
+    condition     = var.read_guard_host == null || can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.read_guard_host))
+    error_message = "read_guard_host must be one full lowercase hostname, such as example.com."
+  }
+}
+
+variable "read_guard_own_header_name" {
+  description = "Header the site's own build sends with read_guard_own_header_value. ReadGuardOwn allows a request for read_guard_host that carries it, before any other read-guard rule. Null (default) omits ReadGuardOwn."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.read_guard_own_header_name == null || can(regex("^[a-z0-9-]+$", var.read_guard_own_header_name))
+    error_message = "read_guard_own_header_name must be lowercase letters, digits and hyphens (WAF requires lowercase)."
+  }
+}
+
+variable "read_guard_own_header_value" {
+  description = "Exact value of read_guard_own_header_name. Required when that name is set. Kept apart from it because a sensitive value cannot drive a dynamic block's for_each."
+  type        = string
+  default     = null
+  sensitive   = true
+
+  validation {
+    condition     = var.read_guard_own_header_name == null || var.read_guard_own_header_value != null
+    error_message = "read_guard_own_header_value is required when read_guard_own_header_name is set."
+  }
+}
+
+variable "read_guard_crawler_lists" {
+  description = "Crawler lists, list name => user-agent regex (lowercase; matched after lowercasing the user agent). Each list gets two empty address sets, <name_prefix>-readguard-<list>-ipv4 and -ipv6, that a job outside this module fills with the operator's published ranges. ReadGuardCrawler labels readguard:crawler:verified a request whose user agent matches a list's regex and whose address is in that same list's sets, on any host. Default empty: no ReadGuardCrawler rule."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for list in keys(var.read_guard_crawler_lists) : can(regex("^[a-z0-9][a-z0-9-]*$", list)) && list != "volume"])
+    error_message = "Each read_guard_crawler_lists name must match ^[a-z0-9][a-z0-9-]*$ (it names two address sets) and must not be volume (the volume sets' name)."
+  }
+
+  # 512 characters is the longest inline regex WAF accepts.
+  validation {
+    condition     = alltrue([for pattern in values(var.read_guard_crawler_lists) : length(pattern) > 0 && length(pattern) <= 512 && pattern == lower(pattern) && can(regexall(pattern, ""))])
+    error_message = "Each read_guard_crawler_lists regex must be a valid lowercase regex of 1 to 512 characters."
+  }
+}
+
+variable "read_guard_script_agent_regex" {
+  description = "User-agent regex of script libraries (lowercase; matched after lowercasing the user agent). One of the checks of ReadGuardScriptShape. Null (default) leaves the check out."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.read_guard_script_agent_regex == null || try(length(var.read_guard_script_agent_regex) > 0 && length(var.read_guard_script_agent_regex) <= 512 && var.read_guard_script_agent_regex == lower(var.read_guard_script_agent_regex) && can(regexall(var.read_guard_script_agent_regex, "")), false)
+    error_message = "read_guard_script_agent_regex must be a valid lowercase regex of 1 to 512 characters."
+  }
+}
+
+variable "read_guard_blocked_crawler_names" {
+  description = "Crawler names (lowercase) that ReadGuardScriptShape matches anywhere in the user agent, so a crawler that keeps reading past the limits from changing addresses is stopped by name once that rule blocks. A verified crawler (readguard:crawler:verified) never matches. Default empty."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for crawler in var.read_guard_blocked_crawler_names : can(regex("^[a-z0-9][a-z0-9._-]*$", crawler))])
+    error_message = "Each read_guard_blocked_crawler_names entry must be lowercase letters, digits, dots, underscores and hyphens."
+  }
+
+  # The names join into one inline regex, and 512 characters is the longest WAF accepts.
+  validation {
+    condition     = length(join("|", [for crawler in var.read_guard_blocked_crawler_names : replace(crawler, ".", "\\.")])) <= 512
+    error_message = "read_guard_blocked_crawler_names is too long for one 512-character WAF regex."
+  }
+}
+
+variable "read_guard_exempt_path_prefixes" {
+  description = "URI path prefixes ReadGuardScriptShape never matches (compared as sent, case-sensitive), for callers that carry their own credential, such as a server calling an internal API. Default empty."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for prefix in var.read_guard_exempt_path_prefixes : startswith(prefix, "/")])
+    error_message = "Each read_guard_exempt_path_prefixes entry must start with /."
+  }
+}
+
+variable "read_guard_speed_limit" {
+  description = "ReadGuardSpeed: more than this many profile-page requests (/perfil/<slug>) for read_guard_host from one address within read_guard_speed_window_sec. Null (default) omits ReadGuardSpeed."
+  type        = number
+  default     = null
+
+  # 10 is the smallest limit AWS WAF accepts for a rate-based rule.
+  validation {
+    condition     = var.read_guard_speed_limit == null || try(var.read_guard_speed_limit >= 10 && floor(var.read_guard_speed_limit) == var.read_guard_speed_limit, false)
+    error_message = "read_guard_speed_limit must be a whole number of at least 10."
+  }
+}
+
+variable "read_guard_speed_window_sec" {
+  description = "Evaluation window of ReadGuardSpeed in seconds."
+  type        = number
+  default     = 600
+
+  validation {
+    condition     = contains([60, 120, 300, 600], var.read_guard_speed_window_sec)
+    error_message = "read_guard_speed_window_sec must be 60, 120, 300, or 600."
+  }
+}
+
+variable "read_guard_actions" {
+  description = "Action (count or block) of each switchable read-guard rule: script_shape (ReadGuardScriptShape), browser_headers (ReadGuardBrowserHeaders), volume (ReadGuardVolume), speed (ReadGuardSpeed). Each defaults to count."
+  type = object({
+    script_shape    = optional(string, "count")
+    browser_headers = optional(string, "count")
+    volume          = optional(string, "count")
+    speed           = optional(string, "count")
+  })
+  default = {}
+
+  validation {
+    condition     = alltrue([for action in values(var.read_guard_actions) : contains(["count", "block"], action)])
+    error_message = "Each read_guard_actions value must be count or block."
+  }
+}
+
+# A firewall block is a 403, which CloudFront's custom error responses turn into the site's "page not found".
+# A read-guard block answers with this code and a Retry-After header instead.
+variable "read_guard_block_status_code" {
+  description = "Status code a read-guard rule answers with when its action is block."
+  type        = number
+  default     = 429
+
+  validation {
+    condition     = var.read_guard_block_status_code >= 200 && var.read_guard_block_status_code <= 599 && floor(var.read_guard_block_status_code) == var.read_guard_block_status_code
+    error_message = "read_guard_block_status_code must be a whole number from 200 to 599."
+  }
+}
+
+variable "read_guard_retry_after_seconds" {
+  description = "Value of the Retry-After header on a read-guard block."
+  type        = number
+  default     = 600
+
+  validation {
+    condition     = var.read_guard_retry_after_seconds >= 0 && floor(var.read_guard_retry_after_seconds) == var.read_guard_retry_after_seconds
+    error_message = "read_guard_retry_after_seconds must be a whole number of seconds."
+  }
+}
+
+# -----------------------------------------------------------------------------
 # Logging
 # -----------------------------------------------------------------------------
 

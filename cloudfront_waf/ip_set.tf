@@ -30,3 +30,32 @@ resource "aws_wafv2_ip_set" "probe_ban" {
     ignore_changes = [addresses]
   }
 }
+
+# Read guard: each crawler list's published ranges, one set per address family. A job outside this module
+# (waf-read-guard, infra-lambdas) writes the addresses, so Terraform ignores them.
+resource "aws_wafv2_ip_set" "read_guard_crawler" {
+  for_each           = local.read_guard_crawler_sets
+  name               = "${local.resource_prefix}-readguard-${each.value.list}-${each.value.family}"
+  scope              = "CLOUDFRONT"
+  ip_address_version = each.value.version
+  addresses          = []
+  tags               = var.tags
+
+  lifecycle {
+    ignore_changes = [addresses]
+  }
+}
+
+# Read guard: addresses of clients over the reading limits, written by the same job and read by ReadGuardVolume.
+resource "aws_wafv2_ip_set" "read_guard_volume" {
+  for_each           = local.read_guard_enabled ? { ipv4 = "IPV4", ipv6 = "IPV6" } : {}
+  name               = "${local.resource_prefix}-readguard-volume-${each.key}"
+  scope              = "CLOUDFRONT"
+  ip_address_version = each.value
+  addresses          = []
+  tags               = var.tags
+
+  lifecycle {
+    ignore_changes = [addresses]
+  }
+}

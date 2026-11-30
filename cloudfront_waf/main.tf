@@ -13,8 +13,18 @@
 # | Probe path set in HighConfidencePath (probe_patterns)  |        ~65 |
 # | Label blocks (label_blocks), each pair                 |     ~20–40 |
 # | Probe ban rule (probe_ban_enabled)                     |         ~2 |
+# | Read guard (read_guard_host), estimate, not measured:  |            |
+# |   ReadGuardOwn, ScriptShape, BrowserHeaders, Volume,   |            |
+# |   Speed (+13 with read_guard_blocked_crawler_names)    |       ~132 |
+# |   ReadGuardCrawler, 14 per list and address family     |  ~28/list |
+# |   infra-crm's 9 crawler lists, all six rules           |       ~384 |
 # | Projected total, base only (Known Bad Inputs off)      | ~1,075–1,175 |
 # | infra-crm prod with every option on (check-capacity)   |      1,708 |
+# | infra-crm prod plus the read guard (estimate)          |    ~2,092 |
+#
+# The read guard's estimate takes 2 WCU for a byte match, 3 for an inline regex,
+# 1 for an IP set, label or size match, 2 for a rate rule, and 10 for each text
+# transformation other than NONE. Above 2,000 the ACL is in the next price tier.
 #
 # Do not add AWSManagedRulesLinuxRuleSet (200 WCU). Anonymous IP List and
 # Common Bot Control are deferred (cost + WCU).
@@ -1507,6 +1517,613 @@ resource "aws_wafv2_web_acl" "this" {
       visibility_config {
         cloudwatch_metrics_enabled = true
         metric_name                = "${local.metric_name_prefix}-${rule.value.name}-rate-limit"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # ---------------------------------------------------------------------------
+  # 200–205 — Read guard (read_guard_host): how many directory pages each client
+  # reads on one host. ReadGuardOwn allows the site's own build. ReadGuardCrawler
+  # only counts and adds the verified label, on any host. The other four match
+  # only read_guard_host and requests without the verified label, and count or
+  # block by read_guard_actions; a block answers read_guard_block_status_code
+  # with Retry-After. Statements nest at most three levels of and / or / not,
+  # the provider's limit; only ReadGuardScriptShape uses the third.
+  # ---------------------------------------------------------------------------
+  dynamic "rule" {
+    for_each = local.read_guard_own_enabled ? [1] : []
+    content {
+      name     = "ReadGuardOwn"
+      priority = local.priority.read_guard_own
+
+      action {
+        allow {}
+      }
+
+      statement {
+        and_statement {
+          statement {
+            byte_match_statement {
+              search_string         = var.read_guard_host
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            byte_match_statement {
+              search_string         = var.read_guard_own_header_value
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                single_header {
+                  name = var.read_guard_own_header_name
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "NONE"
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-own"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # A crawler is verified only from its own operator's addresses: one branch per
+  # list and address family, each "that list's user agents AND that list's set".
+  dynamic "rule" {
+    for_each = local.read_guard_crawler_enabled ? [1] : []
+    content {
+      name     = "ReadGuardCrawler"
+      priority = local.priority.read_guard_crawler
+
+      action {
+        count {}
+      }
+
+      rule_label {
+        name = local.read_guard_verified_label
+      }
+
+      statement {
+        or_statement {
+          dynamic "statement" {
+            for_each = local.read_guard_crawler_sets
+            iterator = branch
+            content {
+              and_statement {
+                statement {
+                  regex_match_statement {
+                    regex_string = branch.value.agent_regex
+                    field_to_match {
+                      single_header {
+                        name = "user-agent"
+                      }
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
+                  }
+                }
+
+                statement {
+                  ip_set_reference_statement {
+                    arn = aws_wafv2_ip_set.read_guard_crawler[branch.key].arn
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-crawler"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # A script, not a browser: a script library's user agent, a blocked crawler
+  # name, no Accept, or Accept-Encoding absent or identity. An absent header is
+  # "not (size >= 0)": a missing header never matches the inner statement.
+  dynamic "rule" {
+    for_each = local.read_guard_enabled ? [1] : []
+    content {
+      name     = "ReadGuardScriptShape"
+      priority = local.priority.read_guard_script_shape
+
+      action {
+        dynamic "count" {
+          for_each = var.read_guard_actions.script_shape == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = var.read_guard_actions.script_shape == "block" ? [1] : []
+          content {
+            custom_response {
+              response_code = var.read_guard_block_status_code
+              response_header {
+                name  = "Retry-After"
+                value = tostring(var.read_guard_retry_after_seconds)
+              }
+            }
+          }
+        }
+      }
+
+      statement {
+        and_statement {
+          statement {
+            byte_match_statement {
+              search_string         = var.read_guard_host
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                label_match_statement {
+                  scope = "LABEL"
+                  key   = local.read_guard_verified_label
+                }
+              }
+            }
+          }
+
+          dynamic "statement" {
+            for_each = var.read_guard_exempt_path_prefixes
+            iterator = prefix
+            content {
+              not_statement {
+                statement {
+                  byte_match_statement {
+                    search_string         = prefix.value
+                    positional_constraint = "STARTS_WITH"
+                    field_to_match {
+                      uri_path {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          statement {
+            or_statement {
+              dynamic "statement" {
+                for_each = var.read_guard_script_agent_regex != null ? [var.read_guard_script_agent_regex] : []
+                iterator = agent_regex
+                content {
+                  regex_match_statement {
+                    regex_string = agent_regex.value
+                    field_to_match {
+                      single_header {
+                        name = "user-agent"
+                      }
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
+                  }
+                }
+              }
+
+              dynamic "statement" {
+                for_each = local.read_guard_blocked_crawler_regex != null ? [local.read_guard_blocked_crawler_regex] : []
+                iterator = crawler_regex
+                content {
+                  regex_match_statement {
+                    regex_string = crawler_regex.value
+                    field_to_match {
+                      single_header {
+                        name = "user-agent"
+                      }
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
+                  }
+                }
+              }
+
+              statement {
+                not_statement {
+                  statement {
+                    size_constraint_statement {
+                      comparison_operator = "GE"
+                      size                = 0
+                      field_to_match {
+                        single_header {
+                          name = "accept"
+                        }
+                      }
+                      text_transformation {
+                        priority = 0
+                        type     = "NONE"
+                      }
+                    }
+                  }
+                }
+              }
+
+              statement {
+                not_statement {
+                  statement {
+                    size_constraint_statement {
+                      comparison_operator = "GE"
+                      size                = 0
+                      field_to_match {
+                        single_header {
+                          name = "accept-encoding"
+                        }
+                      }
+                      text_transformation {
+                        priority = 0
+                        type     = "NONE"
+                      }
+                    }
+                  }
+                }
+              }
+
+              statement {
+                byte_match_statement {
+                  search_string         = "identity"
+                  positional_constraint = "EXACTLY"
+                  field_to_match {
+                    single_header {
+                      name = "accept-encoding"
+                    }
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "LOWERCASE"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-script-shape"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # A browser's user agent (naming no crawler) reading a profile without the
+  # Sec-Fetch-Mode header every current browser sends.
+  dynamic "rule" {
+    for_each = local.read_guard_enabled ? [1] : []
+    content {
+      name     = "ReadGuardBrowserHeaders"
+      priority = local.priority.read_guard_browser_headers
+
+      action {
+        dynamic "count" {
+          for_each = var.read_guard_actions.browser_headers == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = var.read_guard_actions.browser_headers == "block" ? [1] : []
+          content {
+            custom_response {
+              response_code = var.read_guard_block_status_code
+              response_header {
+                name  = "Retry-After"
+                value = tostring(var.read_guard_retry_after_seconds)
+              }
+            }
+          }
+        }
+      }
+
+      statement {
+        and_statement {
+          statement {
+            byte_match_statement {
+              search_string         = var.read_guard_host
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                label_match_statement {
+                  scope = "LABEL"
+                  key   = local.read_guard_verified_label
+                }
+              }
+            }
+          }
+
+          statement {
+            regex_match_statement {
+              regex_string = local.read_guard_profile_read_regex
+              field_to_match {
+                uri_path {}
+              }
+              text_transformation {
+                priority = 0
+                type     = "NONE"
+              }
+            }
+          }
+
+          statement {
+            regex_match_statement {
+              regex_string = local.read_guard_browser_agent_regex
+              field_to_match {
+                single_header {
+                  name = "user-agent"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                regex_match_statement {
+                  regex_string = local.read_guard_crawler_word_regex
+                  field_to_match {
+                    single_header {
+                      name = "user-agent"
+                    }
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "LOWERCASE"
+                  }
+                }
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                size_constraint_statement {
+                  comparison_operator = "GE"
+                  size                = 0
+                  field_to_match {
+                    single_header {
+                      name = "sec-fetch-mode"
+                    }
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "NONE"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-browser-headers"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # Addresses the waf-read-guard job found over the reading limits.
+  dynamic "rule" {
+    for_each = local.read_guard_enabled ? [1] : []
+    content {
+      name     = "ReadGuardVolume"
+      priority = local.priority.read_guard_volume
+
+      action {
+        dynamic "count" {
+          for_each = var.read_guard_actions.volume == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = var.read_guard_actions.volume == "block" ? [1] : []
+          content {
+            custom_response {
+              response_code = var.read_guard_block_status_code
+              response_header {
+                name  = "Retry-After"
+                value = tostring(var.read_guard_retry_after_seconds)
+              }
+            }
+          }
+        }
+      }
+
+      statement {
+        and_statement {
+          statement {
+            byte_match_statement {
+              search_string         = var.read_guard_host
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                label_match_statement {
+                  scope = "LABEL"
+                  key   = local.read_guard_verified_label
+                }
+              }
+            }
+          }
+
+          statement {
+            or_statement {
+              statement {
+                ip_set_reference_statement {
+                  arn = aws_wafv2_ip_set.read_guard_volume["ipv4"].arn
+                }
+              }
+              statement {
+                ip_set_reference_statement {
+                  arn = aws_wafv2_ip_set.read_guard_volume["ipv6"].arn
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-volume"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # More than read_guard_speed_limit profile pages in the window from one address.
+  dynamic "rule" {
+    for_each = local.read_guard_speed_enabled ? [1] : []
+    content {
+      name     = "ReadGuardSpeed"
+      priority = local.priority.read_guard_speed
+
+      action {
+        dynamic "count" {
+          for_each = var.read_guard_actions.speed == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = var.read_guard_actions.speed == "block" ? [1] : []
+          content {
+            custom_response {
+              response_code = var.read_guard_block_status_code
+              response_header {
+                name  = "Retry-After"
+                value = tostring(var.read_guard_retry_after_seconds)
+              }
+            }
+          }
+        }
+      }
+
+      statement {
+        rate_based_statement {
+          limit                 = var.read_guard_speed_limit
+          evaluation_window_sec = var.read_guard_speed_window_sec
+          # The scope-down pins the host and path, so the source IP alone is the key.
+          aggregate_key_type = "IP"
+
+          scope_down_statement {
+            and_statement {
+              statement {
+                byte_match_statement {
+                  search_string         = var.read_guard_host
+                  positional_constraint = "EXACTLY"
+                  field_to_match {
+                    single_header {
+                      name = "host"
+                    }
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "LOWERCASE"
+                  }
+                }
+              }
+
+              statement {
+                regex_match_statement {
+                  regex_string = local.read_guard_profile_page_regex
+                  field_to_match {
+                    uri_path {}
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "NONE"
+                  }
+                }
+              }
+
+              statement {
+                not_statement {
+                  statement {
+                    label_match_statement {
+                      scope = "LABEL"
+                      key   = local.read_guard_verified_label
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-speed"
         sampled_requests_enabled   = var.sampled_requests_enabled
       }
     }
