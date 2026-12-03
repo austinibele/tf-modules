@@ -491,10 +491,11 @@ variable "host_ip_allowlist_bypass_values" {
 # -----------------------------------------------------------------------------
 
 variable "host_path_rate_limits" {
-  description = "Rate limits for one path prefix on one host, counted per source IP. For each entry, a source IP that sends more than limit requests whose Host header equals host and whose URI path starts with path_prefix within evaluation_window_sec seconds gets action (block or count) on the excess until its rate drops. Requests for other hosts or paths never match. Trusted IPs are allowed before this rule runs."
+  description = "Rate limits for one path prefix on one host or a set of hosts, counted per source IP. Each entry gives either host (one hostname) or hosts (one or more hostnames, counted together). For each entry, a source IP that sends more than limit requests whose Host header equals host, or any of hosts, and whose URI path starts with path_prefix within evaluation_window_sec seconds gets action (block or count) on the excess until its rate drops: with hosts, the requests to all of them add up to one count. Requests for other hosts or paths never match. Trusted IPs are allowed before this rule runs. Each entry is one rate-based rule, and AWS allows 10 in a web ACL, the module's own (up to 5) included."
   type = list(object({
     name                  = string
-    host                  = string
+    host                  = optional(string)
+    hosts                 = optional(list(string), [])
     path_prefix           = string
     limit                 = number
     evaluation_window_sec = optional(number, 300)
@@ -512,10 +513,23 @@ variable "host_path_rate_limits" {
     error_message = "Each host_path_rate_limits name must be unique and match ^[a-z0-9][a-z0-9-]*$."
   }
 
+  validation {
+    condition     = alltrue([for entry in var.host_path_rate_limits : (entry.host == null) != (length(entry.hosts) == 0)])
+    error_message = "Each host_path_rate_limits entry gives either host or a non-empty hosts, not both."
+  }
+
   # The host is matched exactly, as in host_ip_allowlists: a partial host would rate-limit the other sites on the ACL.
   validation {
-    condition     = alltrue([for entry in var.host_path_rate_limits : can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", entry.host))])
-    error_message = "Each host_path_rate_limits host must be one full lowercase hostname, such as example.com."
+    condition = alltrue(flatten([for entry in var.host_path_rate_limits : [
+      for host in concat(entry.host == null ? [] : [entry.host], entry.hosts) : can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", host))
+    ]]))
+    error_message = "Each host_path_rate_limits host, and each entry of hosts, must be one full lowercase hostname, such as example.com."
+  }
+
+  # hosts becomes one inline regex, ^(a\.com|b\.com)$ (main.tf), and AWS WAF takes at most 512 characters in one.
+  validation {
+    condition     = alltrue([for entry in var.host_path_rate_limits : length("^(${join("|", [for host in entry.hosts : replace(host, ".", "\\.")])})$") <= 512])
+    error_message = "Each host_path_rate_limits hosts list must fit one 512-character regex: shorten it or split the entry."
   }
 
   validation {

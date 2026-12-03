@@ -10,6 +10,7 @@
 # | three rate rules with scope-downs, allow rules         | ~150–250 |
 # | Per-host IP allowlist rules (host_ip_allowlists), each |        ~15 |
 # | Per-host path rate rules (host_path_rate_limits), each |        ~25 |
+# |   (an entry with hosts: one regex match, about +1)     |            |
 # | Probe path set in HighConfidencePath (probe_patterns)  |        ~65 |
 # | Label blocks (label_blocks), each pair                 |     ~20–40 |
 # | Probe ban rule (probe_ban_enabled)                     |         ~2 |
@@ -1451,7 +1452,7 @@ resource "aws_wafv2_web_acl" "this" {
   }
 
   # ---------------------------------------------------------------------------
-  # 160 — Per-host path rate limits (host_path_rate_limits), one rule per entry
+  # 160 — Per-host path rate limits (host_path_rate_limits), one rule per entry, on one host or several
   # ---------------------------------------------------------------------------
   dynamic "rule" {
     for_each = var.host_path_rate_limits
@@ -1474,24 +1475,46 @@ resource "aws_wafv2_web_acl" "this" {
         rate_based_statement {
           limit                 = rule.value.limit
           evaluation_window_sec = rule.value.evaluation_window_sec
-          # The scope-down pins the host, so the source IP alone is the key: one counter per IP for
-          # this host and path, independent of the ACL-wide dynamic rate rules (which only count).
+          # The scope-down pins the host (or the hosts), so the source IP alone is the key: one counter per
+          # IP for this path on these hosts together, independent of the ACL-wide dynamic rate rules (which
+          # only count).
           aggregate_key_type = "IP"
 
           scope_down_statement {
             and_statement {
+              # host: the Host header equals it. hosts: one inline regex anchored on both ends, so any one of
+              # them exactly; a regex also covers a single host, where an or_statement would need two.
               statement {
-                byte_match_statement {
-                  search_string         = rule.value.host
-                  positional_constraint = "EXACTLY"
-                  field_to_match {
-                    single_header {
-                      name = "host"
+                dynamic "byte_match_statement" {
+                  for_each = rule.value.host != null ? [rule.value.host] : []
+                  content {
+                    search_string         = byte_match_statement.value
+                    positional_constraint = "EXACTLY"
+                    field_to_match {
+                      single_header {
+                        name = "host"
+                      }
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
                     }
                   }
-                  text_transformation {
-                    priority = 0
-                    type     = "LOWERCASE"
+                }
+
+                dynamic "regex_match_statement" {
+                  for_each = rule.value.host == null ? ["^(${join("|", [for host in rule.value.hosts : replace(host, ".", "\\.")])})$"] : []
+                  content {
+                    regex_string = regex_match_statement.value
+                    field_to_match {
+                      single_header {
+                        name = "host"
+                      }
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
                   }
                 }
               }
