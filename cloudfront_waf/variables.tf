@@ -504,8 +504,8 @@ variable "host_path_rate_limits" {
   default = []
 
   validation {
-    condition     = length(var.host_path_rate_limits) <= 10
-    error_message = "host_path_rate_limits takes at most 10 entries (rule priorities 160 to 169)."
+    condition     = length(var.host_path_rate_limits) <= 7
+    error_message = "host_path_rate_limits takes at most 7 entries: AWS allows 10 rate-based rules in a web ACL and the module always has 3 of its own (fewer still with RateLimitBetterAuth or ReadGuardSpeed on; the web ACL's precondition checks the total)."
   }
 
   validation {

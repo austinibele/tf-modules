@@ -2159,4 +2159,11 @@ resource "aws_wafv2_web_acl" "this" {
   }
 
   tags = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = local.rate_based_rule_count <= local.rate_based_rule_limit
+      error_message = "This web ACL would hold ${local.rate_based_rule_count} rate-based rules and AWS allows ${local.rate_based_rule_limit}: HardDynamicRate, SoftDynamicRate and StaticObservationRate, RateLimitBetterAuth when better_auth_rate_enabled, ReadGuardSpeed when read_guard_host and read_guard_speed_limit are set, and one per host_path_rate_limits entry. Give an entry several hosts instead of adding entries."
+    }
+  }
 }

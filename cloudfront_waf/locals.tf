@@ -58,6 +58,12 @@ locals {
     })
   ]
 
+  # Every rate_based_statement in main.tf: HardDynamicRate, SoftDynamicRate and StaticObservationRate always,
+  # RateLimitBetterAuth and ReadGuardSpeed when on, one per host_path_rate_limits entry. AWS allows 10 in one
+  # web ACL; the precondition on aws_wafv2_web_acl.this fails the plan above that, where AWS would fail the apply.
+  rate_based_rule_limit = 10
+  rate_based_rule_count = 3 + (var.better_auth_rate_enabled ? 1 : 0) + (local.read_guard_speed_enabled ? 1 : 0) + length(var.host_path_rate_limits)
+
   priority = {
     trusted_ips          = 10
     host_ip_allowlist    = 11 # one per entry, 11 to 19
