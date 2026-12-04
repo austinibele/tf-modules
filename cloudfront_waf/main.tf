@@ -1,31 +1,30 @@
-# WCU budget (Linux rule set intentionally omitted; 1,500 to 2,000 is one price tier)
+# WCU budget (Linux rule set intentionally omitted). Up to 1,500 is the base request price, 1,500 to 2,000
+# the next tier.
 #
-# | Component                                              | WCU        |
-# | ------------------------------------------------------ | ---------: |
-# | AWSManagedRulesCommonRuleSet                           |        700 |
-# | AWSManagedRulesSQLiRuleSet                             |        200 |
-# | AWSManagedRulesAmazonIpReputationList                  |         25 |
-# | AWSManagedRulesKnownBadInputsRuleSet (opt-in, off)     |      (200) |
-# | Custom: header (compound + XFF-only), path, traversal, |            |
-# | three rate rules with scope-downs, allow rules         | ~150–250 |
-# | Per-host IP allowlist rules (host_ip_allowlists), each |        ~15 |
-# | Per-host path rate rules (host_path_rate_limits), each |        ~25 |
-# |   (an entry with hosts: one regex match, about +1)     |            |
-# | Probe path set in HighConfidencePath (probe_patterns)  |        ~65 |
-# | Label blocks (label_blocks), each pair                 |     ~20–40 |
-# | Probe ban rule (probe_ban_enabled)                     |         ~2 |
-# | Read guard (read_guard_host), estimate, not measured:  |            |
-# |   ReadGuardOwn, ScriptShape, BrowserHeaders, Volume,   |            |
-# |   Speed (+13 with read_guard_blocked_crawler_names)    |       ~132 |
-# |   ReadGuardCrawler, 14 per list and address family     |  ~28/list |
-# |   infra-crm's 9 crawler lists, all six rules           |       ~384 |
-# | Projected total, base only (Known Bad Inputs off)      | ~1,075–1,175 |
-# | infra-crm prod with every option on (check-capacity)   |      1,708 |
-# | infra-crm prod plus the read guard (estimate)          |    ~2,092 |
+# | Component                                                  |     WCU |
+# | ---------------------------------------------------------- | ------: |
+# | AWSManagedRulesCommonRuleSet                               |     700 |
+# | AWSManagedRulesSQLiRuleSet                                 |     200 |
+# | AWSManagedRulesAmazonIpReputationList                      |      25 |
+# | AWSManagedRulesKnownBadInputsRuleSet (opt-in, off)         |   (200) |
+# | Allow rules and the path rule without its probe set        |     ~60 |
+# | Six optional watch rules (the *_enabled inputs), measured  |         |
+# |   each removed alone: header compound 235, XFF-only 25,    |         |
+# |   traversal 33, hard rate 97, soft rate 115, static 95     |    ~600 |
+# | Per-host IP allowlist rules (host_ip_allowlists), each     |     ~15 |
+# | Per-host path rate rules (host_path_rate_limits), each     |     ~25 |
+# |   (an entry with hosts: one regex match, about +1)         |         |
+# | Probe path set in HighConfidencePath (probe_patterns)      |     ~65 |
+# | Label blocks (label_blocks), each pair                     |  ~20-40 |
+# | Probe ban rule (probe_ban_enabled)                         |      ~2 |
+# | Read guard (read_guard_host) with infra-crm's 9 crawler    |         |
+# |   lists, all six rules (check-capacity before and after)   |    ~154 |
+# | infra-crm prod, every option on, no read guard (measured)  |   1,708 |
+# | infra-crm prod plus the read guard (measured 2026-12-04)   |   1,862 |
+# | infra-crm prod without the six watch rules and the label   |         |
+# |   blocks (check-capacity)                                  |   1,238 |
 #
-# The read guard's estimate takes 2 WCU for a byte match, 3 for an inline regex,
-# 1 for an IP set, label or size match, 2 for a rate rule, and 10 for each text
-# transformation other than NONE. Above 2,000 the ACL is in the next price tier.
+# "measured" is AWS check-capacity on the rendered rule list.
 #
 # Do not add AWSManagedRulesLinuxRuleSet (200 WCU). Anonymous IP List and
 # Common Bot Control are deferred (cost + WCU).
@@ -357,52 +356,55 @@ resource "aws_wafv2_web_acl" "this" {
   # ---------------------------------------------------------------------------
   # 30 — Invalid client-identity (compound: XFF AND any second header)
   # ---------------------------------------------------------------------------
-  rule {
-    name     = "InvalidClientIdentityCompound"
-    priority = local.priority.header_compound
+  dynamic "rule" {
+    for_each = var.header_rules_enabled ? [1] : []
+    content {
+      name     = "InvalidClientIdentityCompound"
+      priority = local.priority.header_compound
 
-    action {
-      dynamic "count" {
-        for_each = var.header_compound_action == "count" ? [1] : []
-        content {}
+      action {
+        dynamic "count" {
+          for_each = var.header_compound_action == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = var.header_compound_action == "block" ? [1] : []
+          content {}
+        }
       }
-      dynamic "block" {
-        for_each = var.header_compound_action == "block" ? [1] : []
-        content {}
-      }
-    }
 
-    statement {
-      and_statement {
-        statement {
-          regex_pattern_set_reference_statement {
-            arn = aws_wafv2_regex_pattern_set.invalid_identity.arn
-            field_to_match {
-              single_header {
-                name = "x-forwarded-for"
+      statement {
+        and_statement {
+          statement {
+            regex_pattern_set_reference_statement {
+              arn = aws_wafv2_regex_pattern_set.invalid_identity.arn
+              field_to_match {
+                single_header {
+                  name = "x-forwarded-for"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
               }
             }
-            text_transformation {
-              priority = 0
-              type     = "LOWERCASE"
-            }
           }
-        }
-        statement {
-          or_statement {
-            dynamic "statement" {
-              for_each = local.identity_second_headers
-              content {
-                regex_pattern_set_reference_statement {
-                  arn = aws_wafv2_regex_pattern_set.invalid_identity.arn
-                  field_to_match {
-                    single_header {
-                      name = statement.value
+          statement {
+            or_statement {
+              dynamic "statement" {
+                for_each = local.identity_second_headers
+                content {
+                  regex_pattern_set_reference_statement {
+                    arn = aws_wafv2_regex_pattern_set.invalid_identity.arn
+                    field_to_match {
+                      single_header {
+                        name = statement.value
+                      }
                     }
-                  }
-                  text_transformation {
-                    priority = 0
-                    type     = "LOWERCASE"
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
                   }
                 }
               }
@@ -410,52 +412,55 @@ resource "aws_wafv2_web_acl" "this" {
           }
         }
       }
-    }
 
-    visibility_config {
-      cloudwatch_metrics_enabled = true
-      metric_name                = "${local.metric_name_prefix}-invalid-identity-compound"
-      sampled_requests_enabled   = var.sampled_requests_enabled
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-invalid-identity-compound"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
     }
   }
 
   # ---------------------------------------------------------------------------
   # 40 — Invalid client-identity (XFF only)
   # ---------------------------------------------------------------------------
-  rule {
-    name     = "InvalidClientIdentityXffOnly"
-    priority = local.priority.header_xff_only
+  dynamic "rule" {
+    for_each = var.header_rules_enabled ? [1] : []
+    content {
+      name     = "InvalidClientIdentityXffOnly"
+      priority = local.priority.header_xff_only
 
-    action {
-      dynamic "count" {
-        for_each = var.header_xff_only_action == "count" ? [1] : []
-        content {}
+      action {
+        dynamic "count" {
+          for_each = var.header_xff_only_action == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = var.header_xff_only_action == "block" ? [1] : []
+          content {}
+        }
       }
-      dynamic "block" {
-        for_each = var.header_xff_only_action == "block" ? [1] : []
-        content {}
-      }
-    }
 
-    statement {
-      regex_pattern_set_reference_statement {
-        arn = aws_wafv2_regex_pattern_set.invalid_identity.arn
-        field_to_match {
-          single_header {
-            name = "x-forwarded-for"
+      statement {
+        regex_pattern_set_reference_statement {
+          arn = aws_wafv2_regex_pattern_set.invalid_identity.arn
+          field_to_match {
+            single_header {
+              name = "x-forwarded-for"
+            }
+          }
+          text_transformation {
+            priority = 0
+            type     = "LOWERCASE"
           }
         }
-        text_transformation {
-          priority = 0
-          type     = "LOWERCASE"
-        }
       }
-    }
 
-    visibility_config {
-      cloudwatch_metrics_enabled = true
-      metric_name                = "${local.metric_name_prefix}-invalid-identity-xff"
-      sampled_requests_enabled   = var.sampled_requests_enabled
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-invalid-identity-xff"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
     }
   }
 
@@ -642,46 +647,49 @@ resource "aws_wafv2_web_acl" "this" {
   # ---------------------------------------------------------------------------
   # 70 — Traversal (no NORMALIZE_PATH)
   # ---------------------------------------------------------------------------
-  rule {
-    name     = "Traversal"
-    priority = local.priority.traversal
+  dynamic "rule" {
+    for_each = var.traversal_rule_enabled ? [1] : []
+    content {
+      name     = "Traversal"
+      priority = local.priority.traversal
 
-    action {
-      dynamic "count" {
-        for_each = var.traversal_action == "count" ? [1] : []
-        content {}
-      }
-      dynamic "block" {
-        for_each = var.traversal_action == "block" ? [1] : []
-        content {}
-      }
-    }
-
-    statement {
-      regex_match_statement {
-        regex_string = local.traversal_regex
-        field_to_match {
-          uri_path {}
+      action {
+        dynamic "count" {
+          for_each = var.traversal_action == "count" ? [1] : []
+          content {}
         }
-        text_transformation {
-          priority = 0
-          type     = "URL_DECODE"
-        }
-        text_transformation {
-          priority = 1
-          type     = "URL_DECODE"
-        }
-        text_transformation {
-          priority = 2
-          type     = "LOWERCASE"
+        dynamic "block" {
+          for_each = var.traversal_action == "block" ? [1] : []
+          content {}
         }
       }
-    }
 
-    visibility_config {
-      cloudwatch_metrics_enabled = true
-      metric_name                = "${local.metric_name_prefix}-traversal"
-      sampled_requests_enabled   = var.sampled_requests_enabled
+      statement {
+        regex_match_statement {
+          regex_string = local.traversal_regex
+          field_to_match {
+            uri_path {}
+          }
+          text_transformation {
+            priority = 0
+            type     = "URL_DECODE"
+          }
+          text_transformation {
+            priority = 1
+            type     = "URL_DECODE"
+          }
+          text_transformation {
+            priority = 2
+            type     = "LOWERCASE"
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-traversal"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
     }
   }
 
@@ -1067,68 +1075,84 @@ resource "aws_wafv2_web_acl" "this" {
   # ---------------------------------------------------------------------------
   # 120 — Hard dynamic rate (before soft Challenge)
   # ---------------------------------------------------------------------------
-  rule {
-    name     = "HardDynamicRate"
-    priority = local.priority.hard_dynamic_rate
+  dynamic "rule" {
+    for_each = var.dynamic_rate_rules_enabled ? [1] : []
+    content {
+      name     = "HardDynamicRate"
+      priority = local.priority.hard_dynamic_rate
 
-    action {
-      dynamic "count" {
-        for_each = var.hard_rate_action == "count" ? [1] : []
-        content {}
-      }
-      dynamic "block" {
-        for_each = var.hard_rate_action == "block" ? [1] : []
-        content {}
-      }
-    }
-
-    statement {
-      rate_based_statement {
-        limit                 = var.hard_rate_limit
-        evaluation_window_sec = var.rate_evaluation_window_sec
-        aggregate_key_type    = "CUSTOM_KEYS"
-
-        custom_key {
-          ip {}
+      action {
+        dynamic "count" {
+          for_each = var.hard_rate_action == "count" ? [1] : []
+          content {}
         }
+        dynamic "block" {
+          for_each = var.hard_rate_action == "block" ? [1] : []
+          content {}
+        }
+      }
 
-        custom_key {
-          header {
-            name = "host"
-            text_transformation {
-              priority = 0
-              type     = "LOWERCASE"
+      statement {
+        rate_based_statement {
+          limit                 = var.hard_rate_limit
+          evaluation_window_sec = var.rate_evaluation_window_sec
+          aggregate_key_type    = "CUSTOM_KEYS"
+
+          custom_key {
+            ip {}
+          }
+
+          custom_key {
+            header {
+              name = "host"
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
             }
           }
-        }
 
-        # Keep OPTIONS + static prefix/extension composition aligned with
-        # SoftDynamicRate and StaticObservationRate. Hard intentionally omits
-        # webhook and Better Auth exemptions so floods on those paths still count.
-        scope_down_statement {
-          not_statement {
-            statement {
-              or_statement {
-                statement {
-                  byte_match_statement {
-                    search_string         = "OPTIONS"
-                    positional_constraint = "EXACTLY"
-                    field_to_match {
-                      method {}
-                    }
-                    text_transformation {
-                      priority = 0
-                      type     = "NONE"
+          # Keep OPTIONS + static prefix/extension composition aligned with
+          # SoftDynamicRate and StaticObservationRate. Hard intentionally omits
+          # webhook and Better Auth exemptions so floods on those paths still count.
+          scope_down_statement {
+            not_statement {
+              statement {
+                or_statement {
+                  statement {
+                    byte_match_statement {
+                      search_string         = "OPTIONS"
+                      positional_constraint = "EXACTLY"
+                      field_to_match {
+                        method {}
+                      }
+                      text_transformation {
+                        priority = 0
+                        type     = "NONE"
+                      }
                     }
                   }
-                }
 
-                dynamic "statement" {
-                  for_each = var.static_uri_prefixes
-                  content {
-                    byte_match_statement {
-                      search_string         = statement.value
-                      positional_constraint = "STARTS_WITH"
+                  dynamic "statement" {
+                    for_each = var.static_uri_prefixes
+                    content {
+                      byte_match_statement {
+                        search_string         = statement.value
+                        positional_constraint = "STARTS_WITH"
+                        field_to_match {
+                          uri_path {}
+                        }
+                        text_transformation {
+                          priority = 0
+                          type     = "LOWERCASE"
+                        }
+                      }
+                    }
+                  }
+
+                  statement {
+                    regex_pattern_set_reference_statement {
+                      arn = aws_wafv2_regex_pattern_set.static_extensions.arn
                       field_to_match {
                         uri_path {}
                       }
@@ -1139,150 +1163,106 @@ resource "aws_wafv2_web_acl" "this" {
                     }
                   }
                 }
-
-                statement {
-                  regex_pattern_set_reference_statement {
-                    arn = aws_wafv2_regex_pattern_set.static_extensions.arn
-                    field_to_match {
-                      uri_path {}
-                    }
-                    text_transformation {
-                      priority = 0
-                      type     = "LOWERCASE"
-                    }
-                  }
-                }
               }
             }
           }
         }
       }
-    }
 
-    visibility_config {
-      cloudwatch_metrics_enabled = true
-      metric_name                = "${local.metric_name_prefix}-hard-dynamic-rate"
-      sampled_requests_enabled   = var.sampled_requests_enabled
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-hard-dynamic-rate"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
     }
   }
 
   # ---------------------------------------------------------------------------
   # 130 — Soft dynamic rate (Challenge-capable; webhook- and Better Auth-exempt)
   # ---------------------------------------------------------------------------
-  rule {
-    name     = "SoftDynamicRate"
-    priority = local.priority.soft_dynamic_rate
+  dynamic "rule" {
+    for_each = var.dynamic_rate_rules_enabled ? [1] : []
+    content {
+      name     = "SoftDynamicRate"
+      priority = local.priority.soft_dynamic_rate
 
-    action {
-      dynamic "count" {
-        for_each = var.soft_rate_action == "count" ? [1] : []
-        content {}
-      }
-      dynamic "block" {
-        for_each = var.soft_rate_action == "block" ? [1] : []
-        content {}
-      }
-      dynamic "challenge" {
-        for_each = var.soft_rate_action == "challenge" ? [1] : []
-        content {}
-      }
-    }
-
-    statement {
-      rate_based_statement {
-        limit                 = var.soft_rate_limit
-        evaluation_window_sec = var.rate_evaluation_window_sec
-        aggregate_key_type    = "CUSTOM_KEYS"
-
-        custom_key {
-          ip {}
+      action {
+        dynamic "count" {
+          for_each = var.soft_rate_action == "count" ? [1] : []
+          content {}
         }
+        dynamic "block" {
+          for_each = var.soft_rate_action == "block" ? [1] : []
+          content {}
+        }
+        dynamic "challenge" {
+          for_each = var.soft_rate_action == "challenge" ? [1] : []
+          content {}
+        }
+      }
 
-        custom_key {
-          header {
-            name = "host"
-            text_transformation {
-              priority = 0
-              type     = "LOWERCASE"
+      statement {
+        rate_based_statement {
+          limit                 = var.soft_rate_limit
+          evaluation_window_sec = var.rate_evaluation_window_sec
+          aggregate_key_type    = "CUSTOM_KEYS"
+
+          custom_key {
+            ip {}
+          }
+
+          custom_key {
+            header {
+              name = "host"
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
             }
           }
-        }
 
-        # Keep OPTIONS + static prefix/extension composition aligned with
-        # HardDynamicRate and StaticObservationRate. Soft also exempts webhooks
-        # and Better Auth (below); those extras must stay off the hard rule.
-        scope_down_statement {
-          not_statement {
-            statement {
-              or_statement {
-                statement {
-                  byte_match_statement {
-                    search_string         = "OPTIONS"
-                    positional_constraint = "EXACTLY"
-                    field_to_match {
-                      method {}
-                    }
-                    text_transformation {
-                      priority = 0
-                      type     = "NONE"
-                    }
-                  }
-                }
-
-                dynamic "statement" {
-                  for_each = var.static_uri_prefixes
-                  content {
+          # Keep OPTIONS + static prefix/extension composition aligned with
+          # HardDynamicRate and StaticObservationRate. Soft also exempts webhooks
+          # and Better Auth (below); those extras must stay off the hard rule.
+          scope_down_statement {
+            not_statement {
+              statement {
+                or_statement {
+                  statement {
                     byte_match_statement {
-                      search_string         = statement.value
-                      positional_constraint = "STARTS_WITH"
-                      field_to_match {
-                        uri_path {}
-                      }
-                      text_transformation {
-                        priority = 0
-                        type     = "LOWERCASE"
-                      }
-                    }
-                  }
-                }
-
-                statement {
-                  regex_pattern_set_reference_statement {
-                    arn = aws_wafv2_regex_pattern_set.static_extensions.arn
-                    field_to_match {
-                      uri_path {}
-                    }
-                    text_transformation {
-                      priority = 0
-                      type     = "LOWERCASE"
-                    }
-                  }
-                }
-
-                dynamic "statement" {
-                  for_each = var.webhook_exempt_prefixes
-                  content {
-                    byte_match_statement {
-                      search_string         = statement.value
-                      positional_constraint = "STARTS_WITH"
-                      field_to_match {
-                        uri_path {}
-                      }
-                      text_transformation {
-                        priority = 0
-                        type     = "LOWERCASE"
-                      }
-                    }
-                  }
-                }
-
-                dynamic "statement" {
-                  for_each = var.webhook_exempt_paths
-                  content {
-                    byte_match_statement {
-                      search_string         = statement.value
+                      search_string         = "OPTIONS"
                       positional_constraint = "EXACTLY"
                       field_to_match {
+                        method {}
+                      }
+                      text_transformation {
+                        priority = 0
+                        type     = "NONE"
+                      }
+                    }
+                  }
+
+                  dynamic "statement" {
+                    for_each = var.static_uri_prefixes
+                    content {
+                      byte_match_statement {
+                        search_string         = statement.value
+                        positional_constraint = "STARTS_WITH"
+                        field_to_match {
+                          uri_path {}
+                        }
+                        text_transformation {
+                          priority = 0
+                          type     = "LOWERCASE"
+                        }
+                      }
+                    }
+                  }
+
+                  statement {
+                    regex_pattern_set_reference_statement {
+                      arn = aws_wafv2_regex_pattern_set.static_extensions.arn
+                      field_to_match {
                         uri_path {}
                       }
                       text_transformation {
@@ -1291,22 +1271,56 @@ resource "aws_wafv2_web_acl" "this" {
                       }
                     }
                   }
-                }
 
-                # Better Auth is governed by RateLimitBetterAuth (priority 150)
-                # and must not be challenged by this soft rule when that rule is on.
-                dynamic "statement" {
-                  for_each = var.better_auth_rate_enabled ? [var.better_auth_rate_path_prefix] : []
-                  content {
-                    byte_match_statement {
-                      search_string         = statement.value
-                      positional_constraint = "STARTS_WITH"
-                      field_to_match {
-                        uri_path {}
+                  dynamic "statement" {
+                    for_each = var.webhook_exempt_prefixes
+                    content {
+                      byte_match_statement {
+                        search_string         = statement.value
+                        positional_constraint = "STARTS_WITH"
+                        field_to_match {
+                          uri_path {}
+                        }
+                        text_transformation {
+                          priority = 0
+                          type     = "LOWERCASE"
+                        }
                       }
-                      text_transformation {
-                        priority = 0
-                        type     = "LOWERCASE"
+                    }
+                  }
+
+                  dynamic "statement" {
+                    for_each = var.webhook_exempt_paths
+                    content {
+                      byte_match_statement {
+                        search_string         = statement.value
+                        positional_constraint = "EXACTLY"
+                        field_to_match {
+                          uri_path {}
+                        }
+                        text_transformation {
+                          priority = 0
+                          type     = "LOWERCASE"
+                        }
+                      }
+                    }
+                  }
+
+                  # Better Auth is governed by RateLimitBetterAuth (priority 150)
+                  # and must not be challenged by this soft rule when that rule is on.
+                  dynamic "statement" {
+                    for_each = var.better_auth_rate_enabled ? [var.better_auth_rate_path_prefix] : []
+                    content {
+                      byte_match_statement {
+                        search_string         = statement.value
+                        positional_constraint = "STARTS_WITH"
+                        field_to_match {
+                          uri_path {}
+                        }
+                        text_transformation {
+                          priority = 0
+                          type     = "LOWERCASE"
+                        }
                       }
                     }
                   }
@@ -1316,56 +1330,72 @@ resource "aws_wafv2_web_acl" "this" {
           }
         }
       }
-    }
 
-    visibility_config {
-      cloudwatch_metrics_enabled = true
-      metric_name                = "${local.metric_name_prefix}-soft-dynamic-rate"
-      sampled_requests_enabled   = var.sampled_requests_enabled
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-soft-dynamic-rate"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
     }
   }
 
   # ---------------------------------------------------------------------------
   # 140 — Static observation (COUNT only; inverse of dynamic static-asset match)
   # ---------------------------------------------------------------------------
-  rule {
-    name     = "StaticObservationRate"
-    priority = local.priority.static_observation
+  dynamic "rule" {
+    for_each = var.static_observation_rule_enabled ? [1] : []
+    content {
+      name     = "StaticObservationRate"
+      priority = local.priority.static_observation
 
-    action {
-      count {}
-    }
+      action {
+        count {}
+      }
 
-    statement {
-      rate_based_statement {
-        limit                 = var.static_rate_limit
-        evaluation_window_sec = var.rate_evaluation_window_sec
-        aggregate_key_type    = "CUSTOM_KEYS"
+      statement {
+        rate_based_statement {
+          limit                 = var.static_rate_limit
+          evaluation_window_sec = var.rate_evaluation_window_sec
+          aggregate_key_type    = "CUSTOM_KEYS"
 
-        custom_key {
-          ip {}
-        }
+          custom_key {
+            ip {}
+          }
 
-        custom_key {
-          header {
-            name = "host"
-            text_transformation {
-              priority = 0
-              type     = "LOWERCASE"
+          custom_key {
+            header {
+              name = "host"
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
             }
           }
-        }
 
-        # Inverse of the static-asset match shared with HardDynamicRate and
-        # SoftDynamicRate; keep prefix/extension lists aligned with those rules.
-        scope_down_statement {
-          or_statement {
-            dynamic "statement" {
-              for_each = var.static_uri_prefixes
-              content {
-                byte_match_statement {
-                  search_string         = statement.value
-                  positional_constraint = "STARTS_WITH"
+          # Inverse of the static-asset match shared with HardDynamicRate and
+          # SoftDynamicRate; keep prefix/extension lists aligned with those rules.
+          scope_down_statement {
+            or_statement {
+              dynamic "statement" {
+                for_each = var.static_uri_prefixes
+                content {
+                  byte_match_statement {
+                    search_string         = statement.value
+                    positional_constraint = "STARTS_WITH"
+                    field_to_match {
+                      uri_path {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
+                  }
+                }
+              }
+
+              statement {
+                regex_pattern_set_reference_statement {
+                  arn = aws_wafv2_regex_pattern_set.static_extensions.arn
                   field_to_match {
                     uri_path {}
                   }
@@ -1376,28 +1406,15 @@ resource "aws_wafv2_web_acl" "this" {
                 }
               }
             }
-
-            statement {
-              regex_pattern_set_reference_statement {
-                arn = aws_wafv2_regex_pattern_set.static_extensions.arn
-                field_to_match {
-                  uri_path {}
-                }
-                text_transformation {
-                  priority = 0
-                  type     = "LOWERCASE"
-                }
-              }
-            }
           }
         }
       }
-    }
 
-    visibility_config {
-      cloudwatch_metrics_enabled = true
-      metric_name                = "${local.metric_name_prefix}-static-observation-rate"
-      sampled_requests_enabled   = var.sampled_requests_enabled
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-static-observation-rate"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
     }
   }
 
@@ -2163,7 +2180,7 @@ resource "aws_wafv2_web_acl" "this" {
   lifecycle {
     precondition {
       condition     = local.rate_based_rule_count <= local.rate_based_rule_limit
-      error_message = "This web ACL would hold ${local.rate_based_rule_count} rate-based rules and AWS allows ${local.rate_based_rule_limit}: HardDynamicRate, SoftDynamicRate and StaticObservationRate, RateLimitBetterAuth when better_auth_rate_enabled, ReadGuardSpeed when read_guard_host and read_guard_speed_limit are set, and one per host_path_rate_limits entry. Give an entry several hosts instead of adding entries."
+      error_message = "This web ACL would hold ${local.rate_based_rule_count} rate-based rules and AWS allows ${local.rate_based_rule_limit}: HardDynamicRate and SoftDynamicRate when dynamic_rate_rules_enabled, StaticObservationRate when static_observation_rule_enabled, RateLimitBetterAuth when better_auth_rate_enabled, ReadGuardSpeed when read_guard_host and read_guard_speed_limit are set, and one per host_path_rate_limits entry. Give an entry several hosts instead of adding entries."
     }
   }
 }

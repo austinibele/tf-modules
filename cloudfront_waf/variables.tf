@@ -85,6 +85,37 @@ variable "bypass_host_suffixes" {
 }
 
 # -----------------------------------------------------------------------------
+# Custom rules that can be left out (all on by default)
+#
+# Each rule costs $1 a month and capacity whether it blocks or only counts. A
+# consumer that neither blocks on a rule nor reads its counter turns it off.
+# -----------------------------------------------------------------------------
+
+variable "header_rules_enabled" {
+  description = "Create InvalidClientIdentityCompound and InvalidClientIdentityXffOnly (a client-IP header that claims localhost). False leaves both out: about 260 WCU."
+  type        = bool
+  default     = true
+}
+
+variable "traversal_rule_enabled" {
+  description = "Create Traversal (a path containing /../). False leaves it out: about 33 WCU."
+  type        = bool
+  default     = true
+}
+
+variable "dynamic_rate_rules_enabled" {
+  description = "Create HardDynamicRate and SoftDynamicRate (per-client request rates on non-static paths). False leaves both out: about 212 WCU and two of the ten rate-based rules AWS allows."
+  type        = bool
+  default     = true
+}
+
+variable "static_observation_rule_enabled" {
+  description = "Create StaticObservationRate (a count-only per-client rate on static assets). False leaves it out: about 95 WCU and one rate-based rule."
+  type        = bool
+  default     = true
+}
+
+# -----------------------------------------------------------------------------
 # Custom rule actions (new rules default to count)
 # -----------------------------------------------------------------------------
 
@@ -505,7 +536,7 @@ variable "host_path_rate_limits" {
 
   validation {
     condition     = length(var.host_path_rate_limits) <= 7
-    error_message = "host_path_rate_limits takes at most 7 entries: AWS allows 10 rate-based rules in a web ACL and the module always has 3 of its own (fewer still with RateLimitBetterAuth or ReadGuardSpeed on; the web ACL's precondition checks the total)."
+    error_message = "host_path_rate_limits takes at most 7 entries: AWS allows 10 rate-based rules in a web ACL and the module has up to 3 of its own (HardDynamicRate, SoftDynamicRate, StaticObservationRate; fewer entries still fit with RateLimitBetterAuth or ReadGuardSpeed on; the web ACL's precondition checks the total)."
   }
 
   validation {
