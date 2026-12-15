@@ -522,12 +522,13 @@ variable "host_ip_allowlist_bypass_values" {
 # -----------------------------------------------------------------------------
 
 variable "host_path_rate_limits" {
-  description = "Rate limits for one path prefix on one host or a set of hosts, counted per source IP. Each entry gives either host (one hostname) or hosts (one or more hostnames, counted together). For each entry, a source IP that sends more than limit requests whose Host header equals host, or any of hosts, and whose URI path starts with path_prefix within evaluation_window_sec seconds gets action (block or count) on the excess until its rate drops: with hosts, the requests to all of them add up to one count. Requests for other hosts or paths never match. Trusted IPs are allowed before this rule runs. Each entry is one rate-based rule, and AWS allows 10 in a web ACL, the module's own (up to 5) included."
+  description = "Rate limits for one path prefix on one host or a set of hosts, counted per source IP. Each entry gives either host (one hostname) or hosts (one or more hostnames, counted together). For each entry, a source IP that sends more than limit requests whose Host header equals host, or any of hosts, and whose URI path starts with path_prefix within evaluation_window_sec seconds gets action (block or count) on the excess until its rate drops: with hosts, the requests to all of them add up to one count. With method, only requests of that HTTP method count, so a form's POST can be limited while the reads that share its path are not. Requests for other hosts, paths or methods never match. Trusted IPs are allowed before this rule runs. Each entry is one rate-based rule, and AWS allows 10 in a web ACL, the module's own (up to 5) included."
   type = list(object({
     name                  = string
     host                  = optional(string)
     hosts                 = optional(list(string), [])
     path_prefix           = string
+    method                = optional(string)
     limit                 = number
     evaluation_window_sec = optional(number, 300)
     action                = optional(string, "block")
@@ -566,6 +567,11 @@ variable "host_path_rate_limits" {
   validation {
     condition     = alltrue([for entry in var.host_path_rate_limits : startswith(entry.path_prefix, "/") && entry.path_prefix == lower(entry.path_prefix)])
     error_message = "Each host_path_rate_limits path_prefix must start with / and be lowercase (the rule lowercases the request path before matching)."
+  }
+
+  validation {
+    condition     = alltrue([for entry in var.host_path_rate_limits : entry.method == null || contains(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], coalesce(entry.method, "-"))])
+    error_message = "Each host_path_rate_limits method, when given, must be one uppercase HTTP method: GET, HEAD, POST, PUT, PATCH or DELETE."
   }
 
   # 10 is the smallest limit AWS WAF accepts for a rate-based rule.

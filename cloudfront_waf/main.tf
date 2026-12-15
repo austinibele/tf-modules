@@ -13,7 +13,8 @@
 # |   traversal 33, hard rate 97, soft rate 115, static 95     |    ~600 |
 # | Per-host IP allowlist rules (host_ip_allowlists), each     |     ~15 |
 # | Per-host path rate rules (host_path_rate_limits), each     |     ~25 |
-# |   (an entry with hosts: one regex match, about +1)         |         |
+# |   (an entry with hosts: one regex match, about +1;         |         |
+# |   with method: one byte match, about +2)                   |         |
 # | Probe path set in HighConfidencePath (probe_patterns)      |     ~65 |
 # | Label blocks (label_blocks), each pair                     |  ~20-40 |
 # | Probe ban rule (probe_ban_enabled)                         |      ~2 |
@@ -1546,6 +1547,25 @@ resource "aws_wafv2_web_acl" "this" {
                   text_transformation {
                     priority = 0
                     type     = "LOWERCASE"
+                  }
+                }
+              }
+
+              # method: only requests of that HTTP method count, so a form's POST is limited and the reads that
+              # share its path are not. Without it every method counts.
+              dynamic "statement" {
+                for_each = rule.value.method != null ? [rule.value.method] : []
+                content {
+                  byte_match_statement {
+                    search_string         = statement.value
+                    positional_constraint = "EXACTLY"
+                    field_to_match {
+                      method {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
                   }
                 }
               }
