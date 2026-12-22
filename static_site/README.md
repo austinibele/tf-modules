@@ -17,3 +17,10 @@ but lets each artifact owner supply its reviewed same-origin policy.
 The root module validates the certificate before supplying it to CloudFront while
 the Route 53 module owns validation and aliases. Callers must pass both `aws` and
 the `aws.us_east_1` provider aliases.
+
+The viewer-request function is built by `edge_function`. With `edge_guard` off
+(the default) its code is exactly the function code given, as before. With
+`edge_guard` set to `public` or `private`, the shared edge guard runs first: pass
+`edge_store_arn` (and `edge_private_allowlist` for a private site), and the
+function code defines `siteHandler(event)` instead of `handler(event)`. Load this
+module at `?ref=edge-stable`, the guard's tested release, not `?ref=main`.

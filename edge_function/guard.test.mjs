@@ -1,0 +1,215 @@
+// The edge guard's rules, run in Node against the rendered function (render.mjs builds it as main.tf does).
+// Run: node --test terraform/modules/edge_function/guard.test.mjs
+// Node is not CloudFront's runtime: infra-shared's self-test runs the deployed function there.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { render, load } from './render.mjs';
+
+const NOW = Math.floor(Date.now() / 1000);
+const BLOCK_ALL = { ban: 'block', probe: 'block', deny: 'block', ua_quote: 'block', ch_mismatch: 'log' };
+
+// A fake store: get(key) resolves the value, or rejects as CloudFront does for a missing key.
+function store(keys = {}, { down = false } = {}) {
+  return {
+    get: (key) => (down || !(key in keys) ? Promise.reject(new Error('Key not found')) : Promise.resolve(keys[key])),
+  };
+}
+
+function cfg(m = BLOCK_ALL, extra = {}) {
+  return JSON.stringify({ v: 1, m, trust: [], deny: [], ...extra });
+}
+
+function event({ uri = '/', method = 'GET', ip = '203.0.113.50', headers = {} } = {}) {
+  const h = { host: { value: 'example.org' } };
+  for (const [k, v] of Object.entries(headers)) h[k] = { value: v };
+  return { version: '1.0', context: {}, viewer: { ip }, request: { method, uri, querystring: {}, headers: h, cookies: {} } };
+}
+
+async function run({ keys = {}, down = false, options = {}, ev = {}, rawEvent = null } = {}) {
+  const lines = [];
+  const handler = load(render(options).code, { kvs: store(keys, { down }), console: { log: (s) => lines.push(JSON.parse(s)) } });
+  const result = await handler(rawEvent || event(ev));
+  return { result, lines };
+}
+
+const refused = (result, code = 403) => Boolean(result) && result.statusCode === code && result.headers['cache-control'].value === 'no-store';
+
+test('T1: probe paths are refused after two decodes, lowercasing and normalising', async () => {
+  for (const uri of ['/wp-admin/install.php', '/.env', '/a/%252e%252e/.git/config', '/INDEX.PHP', '//x/./.git/HEAD', '/cgi-bin/luci']) {
+    const { result, lines } = await run({ keys: { cfg: cfg() }, ev: { uri } });
+    assert.ok(refused(result), uri);
+    assert.deepEqual([lines[0].g, lines[0].r], ['block', 'probe'], uri);
+  }
+});
+
+test('T1: ordinary paths pass', async () => {
+  for (const uri of ['/about', '/blog/php-tips', '/_next/static/app.js', '/environment', '/en/wordpress-alternatives']) {
+    const { result, lines } = await run({ keys: { cfg: cfg() }, ev: { uri } });
+    assert.equal(result.uri, uri);
+    assert.equal(lines.length, 0, uri);
+  }
+});
+
+test('T2, T19: a ban refuses until it ends', async () => {
+  const ip = '203.0.113.9';
+  let { result, lines } = await run({ keys: { cfg: cfg(), [`ban:${ip}`]: String(NOW + 3600) }, ev: { ip, uri: '/about' } });
+  assert.ok(refused(result));
+  assert.equal(lines[0].r, 'ban');
+  ({ result } = await run({ keys: { cfg: cfg(), [`ban:${ip}`]: String(NOW - 1) }, ev: { ip, uri: '/about' } }));
+  assert.equal(result.uri, '/about');
+});
+
+test('T3: a user agent that starts with a quotation mark is refused', async () => {
+  const { result, lines } = await run({ keys: { cfg: cfg() }, ev: { headers: { 'user-agent': '"Mozilla/5.0 (Windows NT 10.0)' } } });
+  assert.ok(refused(result));
+  assert.equal(lines[0].r, 'ua_quote');
+});
+
+test('T4: a trusted address passes every check, private sites included', async () => {
+  const keys = { cfg: cfg(BLOCK_ALL, { trust: ['198.51.100.0/24'] }), 'allow:previews': '[]', 'ban:198.51.100.7': String(NOW + 60) };
+  const { result } = await run({ keys, options: { guard: 'private', privateAllowlist: 'previews' }, ev: { ip: '198.51.100.7', uri: '/.env' } });
+  assert.equal(result.uri, '/.env');
+});
+
+test('T5, T13: a private site lets in only its list, and refuses when the list cannot be read', async () => {
+  const options = { guard: 'private', privateAllowlist: 'previews' };
+  const keys = { cfg: cfg(), 'allow:previews': '["192.0.2.0/24"]' };
+  assert.equal((await run({ keys, options, ev: { ip: '192.0.2.5' } })).result.uri, '/');
+  const outsider = await run({ keys, options, ev: { ip: '203.0.113.1' } });
+  assert.ok(refused(outsider.result));
+  assert.equal(outsider.lines[0].r, 'private');
+  for (const ip of ['192.0.2.5', '203.0.113.1']) {
+    assert.ok(refused((await run({ keys: { cfg: cfg() }, options, ev: { ip } })).result), ip);
+    assert.ok(refused((await run({ keys, down: true, options, ev: { ip } })).result), `${ip}, store down`);
+  }
+});
+
+test('T6, T16, T24: mismatched Chrome headers, AI agents and scripts are labelled, never refused', async () => {
+  const keys = { cfg: cfg({ ...BLOCK_ALL, ch_mismatch: 'block' }), names: '{"ai":["claude-user","gptbot"],"script":["curl","python-requests"]}' };
+  let { result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'Mozilla/5.0 Chrome/140.0.0.0 Safari/537.36', 'sec-ch-ua': '"Chromium";v="139", "Not;A=Brand";v="24"' } } });
+  assert.equal(result.headers['x-edge-signals'].value, 'ch_mismatch');
+  ({ result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'Mozilla/5.0 (compatible; Claude-User/1.0; +Claude-User@anthropic.com)' } } }));
+  assert.equal(result.headers['x-edge-signals'].value, 'ai:claude-user');
+  ({ result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'python-requests/2.31' } } }));
+  assert.equal(result.headers['x-edge-signals'].value, 'script:python-requests');
+  ({ result } = await run({ keys, ev: { method: 'GET', headers: { 'user-agent': 'curl/8.4' } } }));
+  assert.equal(result.headers['x-edge-signals'], undefined, 'names are read on form posts only');
+  ({ result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'Mozilla/5.0 Chrome/140.0.0.0' } } }));
+  assert.equal(result.headers['x-edge-signals'], undefined, 'no sec-ch-ua, no label');
+  ({ result } = await run({ keys, ev: { method: 'POST' } }));
+  assert.equal(result.headers['x-edge-signals'], undefined, 'no user agent, no label');
+});
+
+test('T7, T23: the site logic runs as before, and its redirect comes back unchanged', async () => {
+  const rewrite = 'function siteHandler(event) {\n  var request = event.request;\n  request.uri = request.uri + "index.html";\n  return request;\n}\n';
+  let { result } = await run({ keys: { cfg: cfg() }, options: { handlerCode: rewrite }, ev: { uri: '/docs/' } });
+  assert.equal(result.uri, '/docs/index.html');
+  const redirect = "function siteHandler(event) {\n  return { statusCode: 301, statusDescription: 'Moved Permanently', headers: { location: { value: 'https://example.org/' } } };\n}\n";
+  ({ result } = await run({ keys: { cfg: cfg() }, options: { handlerCode: redirect } }));
+  assert.deepEqual(result, { statusCode: 301, statusDescription: 'Moved Permanently', headers: { location: { value: 'https://example.org/' } } });
+});
+
+test('T7: with the guard off and nothing else, the code is the site logic exactly', () => {
+  const site = "function handler(event) {\n    // routing\n    return event.request;\n}\n";
+  const rendered = render({ guard: 'off', storeArn: null, handlerCode: site });
+  assert.equal(rendered.code, site);
+  assert.ok(rendered.passthrough);
+});
+
+test('T8: a refusal writes one line with the reason, address, host, path, user agent and version', async () => {
+  const { lines } = await run({ keys: { cfg: cfg() }, ev: { uri: '/.env', ip: '203.0.113.77', headers: { 'user-agent': 'scanner' } } });
+  assert.equal(lines.length, 1);
+  assert.deepEqual(Object.keys(lines[0]).sort(), ['g', 'h', 'ip', 'r', 'u', 'ua', 'v']);
+  assert.deepEqual([lines[0].ip, lines[0].h, lines[0].u, lines[0].ua, lines[0].v], ['203.0.113.77', 'example.org', '/.env', 'scanner', render().version]);
+});
+
+test('T9: log records and labels, off does nothing', async () => {
+  let { result, lines } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, probe: 'log' }) }, ev: { uri: '/.env' } });
+  assert.equal(result.headers['x-edge-signals'].value, 'probe');
+  assert.deepEqual([lines[0].g, lines[0].r], ['would', 'probe']);
+  ({ result, lines } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, probe: 'off' }) }, ev: { uri: '/.env' } }));
+  assert.equal(result.headers['x-edge-signals'], undefined);
+  assert.equal(lines.length, 0);
+});
+
+test('skip_rules: a skipped rule never applies, whatever the switch', async () => {
+  const { result } = await run({ keys: { cfg: cfg() }, options: { skipRules: ['probe'] }, ev: { uri: '/.env' } });
+  assert.equal(result.uri, '/.env');
+});
+
+test('deny: a path prefix in cfg is refused', async () => {
+  const { result, lines } = await run({ keys: { cfg: cfg(BLOCK_ALL, { deny: ['/api/old-form'] }) }, ev: { uri: '/API/Old-Form/submit' } });
+  assert.ok(refused(result));
+  assert.equal(lines[0].r, 'deny');
+});
+
+test('T12, T21: an unreadable store keeps a public site open but probes are still refused', async () => {
+  assert.equal((await run({ down: true, ev: { uri: '/about' } })).result.uri, '/about');
+  const probe = await run({ down: true, ev: { uri: '/.env' } });
+  assert.ok(refused(probe.result));
+  assert.equal(probe.lines[0].r, 'probe');
+  assert.equal((await run({ down: true, ev: { uri: '/about', headers: { 'user-agent': '"quoted' } } })).result.uri, '/about');
+  const broken = event({ uri: '/about' });
+  delete broken.viewer;
+  const thrown = await run({ keys: { cfg: cfg() }, rawEvent: broken });
+  assert.equal(thrown.result.uri, '/about');
+  assert.equal(thrown.lines[0].g, 'err');
+  const privateBroken = event({ uri: '/about' });
+  delete privateBroken.viewer;
+  assert.ok(refused((await run({ keys: { cfg: cfg() }, options: { guard: 'private', privateAllowlist: 'previews' }, rawEvent: privateBroken })).result));
+});
+
+test('T25: only_paths answers 404 for every other path, trusted addresses included', async () => {
+  const options = { onlyPaths: ['/api/events'] };
+  const keys = { cfg: cfg(BLOCK_ALL, { trust: ['198.51.100.0/24'] }) };
+  assert.equal((await run({ keys, options, ev: { uri: '/api/events' } })).result.uri, '/api/events');
+  assert.equal((await run({ keys, options, ev: { uri: '/api/events', method: 'OPTIONS' } })).result.uri, '/api/events');
+  for (const ip of ['203.0.113.5', '198.51.100.9']) {
+    for (const [method, uri] of [['POST', '/api/ba/sign-in'], ['GET', '/'], ['GET', '/api/events/x']]) {
+      assert.ok(refused((await run({ keys, options, ev: { ip, method, uri } })).result, 404), `${ip} ${uri}`);
+    }
+  }
+  assert.ok(refused((await run({ keys, options: { ...options, guard: 'off' }, ev: { uri: '/api/ba/sign-in' } })).result, 404), 'guard off');
+});
+
+test('T14: a visitor cannot send its own x-edge-signals', async () => {
+  const { result } = await run({ keys: { cfg: cfg() }, ev: { headers: { 'x-edge-signals': 'trusted' } } });
+  assert.equal(result.headers['x-edge-signals'], undefined);
+});
+
+test('T18: broken percent-encoding is no error, and the rules still run', async () => {
+  assert.equal((await run({ keys: { cfg: cfg() }, ev: { uri: '/%E0%A4%A' } })).result.uri, '/%E0%A4%A');
+  assert.ok(refused((await run({ keys: { cfg: cfg() }, ev: { uri: '/%E0%A4%A/.env' } })).result));
+});
+
+test('T22: IPv6 bans by the exact address; allow lists take exact IPv6 addresses', async () => {
+  const ip = '2001:db8::1';
+  assert.equal((await run({ keys: { cfg: cfg(), [`ban:${ip}`]: String(NOW + 60) }, ev: { ip } })).lines[0].r, 'ban');
+  const keys = { cfg: cfg(), 'allow:previews': '["2001:db8::1/128","192.0.2.0/24"]' };
+  const options = { guard: 'private', privateAllowlist: 'previews' };
+  assert.equal((await run({ keys, options, ev: { ip } })).result.uri, '/');
+  assert.ok(refused((await run({ keys, options, ev: { ip: '2001:db8::2' } })).result));
+});
+
+test('IPv4 ranges: /13 and /32 match by prefix', async () => {
+  const options = { guard: 'private', privateAllowlist: 'previews' };
+  const keys = { cfg: cfg(), 'allow:previews': '["191.104.0.0/13","190.65.53.12/32"]' };
+  for (const ip of ['191.104.0.1', '191.111.255.255', '190.65.53.12']) assert.equal((await run({ keys, options, ev: { ip } })).result.uri, '/', ip);
+  for (const ip of ['191.112.0.0', '191.103.255.255', '190.65.53.13']) assert.ok(refused((await run({ keys, options, ev: { ip } })).result), ip);
+});
+
+test('origin_verify: the header is set from the store after the guard, and left off when the read fails', async () => {
+  const options = { originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify'] } };
+  let { result } = await run({ keys: { cfg: cfg(), 'x-origin-verify': 'secret-value' }, options });
+  assert.equal(result.headers['x-origin-verify'].value, 'secret-value');
+  ({ result } = await run({ keys: { cfg: cfg() }, options }));
+  assert.equal(result.headers['x-origin-verify'], undefined);
+});
+
+test("T11 budget: the guard part fits 4,700 bytes, and site logic of avance.ai's size (5,295 bytes compacted) still fits 10,240", () => {
+  const rendered = render({ originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify'] } });
+  assert.ok(rendered.guardPartBytes <= 4700, `guard part ${rendered.guardPartBytes} bytes`);
+  const site = `function siteHandler(event) {\n${'  var x = 1;\n'.repeat(477)}  return event.request;\n}\n`;
+  assert.ok(Buffer.byteLength(site.replace(/^[ \t]+/gm, '')) >= 5295);
+  assert.ok(render({ handlerCode: site }).codeBytes <= 10240);
+});

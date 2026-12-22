@@ -42,6 +42,9 @@ module "static_site_cloudfront" {
   web_acl_id                               = var.web_acl_id
   resource_name_prefix                     = var.resource_name_prefix
   directory_routing_function_code          = var.directory_routing_function_code
+  edge_guard                               = var.edge_guard
+  edge_store_arn                           = var.edge_store_arn
+  edge_private_allowlist                   = var.edge_private_allowlist
   private_static_cache_immutable_assets    = var.private_static_cache_immutable_assets
   no_index                                 = var.no_index
   wait_for_deployment                      = var.wait_for_deployment

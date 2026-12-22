@@ -138,12 +138,25 @@ resource "aws_cloudfront_cache_policy" "immutable_assets" {
   }
 }
 
-resource "aws_cloudfront_function" "redirect_www_to_apex" {
-  name    = "${local.resource_name_prefix}redirect-www-to-apex"
-  runtime = "cloudfront-js-2.0"
-  comment = "Viewer request routing for ${var.domain}"
-  publish = true
-  code    = local.viewer_request_function_code
+# The viewer-request function, built by edge_function: with edge_guard off (the default) its code is
+# exactly local.viewer_request_function_code, as before. With the guard on, that code defines
+# siteHandler(event) and the edge guard runs first (CRM plan
+# docs/plans/2026-12-22_0936_shared-edge-guard-function.md, item 1.2).
+module "viewer_request" {
+  source = "../../../edge_function"
+
+  name              = "${local.resource_name_prefix}redirect-www-to-apex"
+  comment           = "Viewer request routing for ${var.domain}"
+  handler_code      = local.viewer_request_function_code
+  guard             = var.edge_guard
+  store_arn         = var.edge_store_arn
+  private_allowlist = var.edge_private_allowlist
+  tags              = var.tags
+}
+
+moved {
+  from = aws_cloudfront_function.redirect_www_to_apex
+  to   = module.viewer_request.aws_cloudfront_function.this
 }
 
 resource "aws_cloudfront_origin_request_policy" "private_static" {
@@ -268,7 +281,7 @@ resource "aws_cloudfront_distribution" "main" {
 
     function_association {
       event_type   = "viewer-request"
-      function_arn = aws_cloudfront_function.redirect_www_to_apex.arn
+      function_arn = module.viewer_request.arn
     }
   }
 
@@ -287,7 +300,7 @@ resource "aws_cloudfront_distribution" "main" {
 
       function_association {
         event_type   = "viewer-request"
-        function_arn = aws_cloudfront_function.redirect_www_to_apex.arn
+        function_arn = module.viewer_request.arn
       }
     }
   }
@@ -307,7 +320,7 @@ resource "aws_cloudfront_distribution" "main" {
 
       function_association {
         event_type   = "viewer-request"
-        function_arn = aws_cloudfront_function.redirect_www_to_apex.arn
+        function_arn = module.viewer_request.arn
       }
     }
   }
@@ -327,7 +340,7 @@ resource "aws_cloudfront_distribution" "main" {
 
       function_association {
         event_type   = "viewer-request"
-        function_arn = aws_cloudfront_function.redirect_www_to_apex.arn
+        function_arn = module.viewer_request.arn
       }
     }
   }
@@ -347,7 +360,7 @@ resource "aws_cloudfront_distribution" "main" {
 
       function_association {
         event_type   = "viewer-request"
-        function_arn = aws_cloudfront_function.redirect_www_to_apex.arn
+        function_arn = module.viewer_request.arn
       }
     }
   }
@@ -367,7 +380,7 @@ resource "aws_cloudfront_distribution" "main" {
 
       function_association {
         event_type   = "viewer-request"
-        function_arn = aws_cloudfront_function.redirect_www_to_apex.arn
+        function_arn = module.viewer_request.arn
       }
     }
   }

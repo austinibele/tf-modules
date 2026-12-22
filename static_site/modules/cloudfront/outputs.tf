@@ -25,6 +25,6 @@ output "web_acl_id" {
 
 output "function_arn" {
   description = "ARN of the CloudFront function handling redirects."
-  value       = aws_cloudfront_function.redirect_www_to_apex.arn
+  value       = module.viewer_request.arn
 }
 

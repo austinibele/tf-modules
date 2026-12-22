@@ -224,3 +224,21 @@ variable "api_origin_lambda_oac" {
   type        = bool
   default     = false
 }
+
+variable "edge_guard" {
+  description = "The edge guard in the viewer-request function: off (default; the function is exactly its code), public or private. With it on, the function code defines siteHandler(event) instead of handler(event)."
+  type        = string
+  default     = "off"
+}
+
+variable "edge_store_arn" {
+  description = "The account's key value store (infra-shared output edge_store_arn). Required when edge_guard is on."
+  type        = string
+  default     = null
+}
+
+variable "edge_private_allowlist" {
+  description = "With edge_guard private: the store key allow:<name> listing the addresses let in."
+  type        = string
+  default     = null
+}
