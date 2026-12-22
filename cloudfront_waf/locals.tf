@@ -22,21 +22,10 @@ locals {
     "x-azure-socketip",
   ]
 
-  # Verbatim from the plan's High-confidence public-path policy.
-  # The plan lists 8 URI regexes (plus a separate traversal statement).
-  path_patterns_impossible = [
-    "(^|/)\\.env($|[./])",
-    "(^|/)\\.(git|svn|hg)($|/)",
-    "(^|/)\\.aws/credentials$",
-    "(^|/)proc/(self|[0-9]+)/environ$",
-    "(^|/)etc/(passwd|shadow)$",
-  ]
-
-  path_patterns_remainder = [
-    "(^|/)(package(-lock)?\\.json|pnpm-lock\\.yaml|yarn\\.lock|next\\.config\\.(js|mjs|cjs|ts)|serverless\\.ya?ml|terraform\\.tfstate(\\.backup)?|[^/]+\\.tfvars(\\.json)?)$",
-    "(^|/)vendor/phpunit/phpunit/(src/)?util/php/eval-stdin\\.php$",
-    "(^|/)(wp-config\\.php|\\.htaccess|\\.htpasswd|composer\\.(json|lock)|auth\\.json|appsettings(\\.[^/]+)?\\.json)$",
-  ]
+  # Probe patterns live in edge_rules, which the edge guard reads too (CRM plan
+  # docs/plans/2026-12-22_0936_shared-edge-guard-function.md, item 1.1).
+  path_patterns_impossible = module.edge_rules.path_patterns_impossible
+  path_patterns_remainder  = module.edge_rules.path_patterns_remainder
 
   traversal_regex = "(^|/)\\.\\.(/|$)"
 
