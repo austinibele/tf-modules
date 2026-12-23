@@ -19,11 +19,13 @@
 # | Label blocks (label_blocks), each pair                     |  ~20-40 |
 # | Probe ban rule (probe_ban_enabled)                         |      ~2 |
 # | Read guard (read_guard_host) with infra-crm's 9 crawler    |         |
-# |   lists, all six rules (check-capacity before and after)   |    ~154 |
+# |   lists, all eight rules (check-capacity)                  |    ~195 |
 # | infra-crm prod, every option on, no read guard (measured)  |   1,708 |
 # | infra-crm prod plus the read guard (measured 2026-12-04)   |   1,862 |
 # | infra-crm prod without the six watch rules and the label   |         |
 # |   blocks (check-capacity)                                  |   1,238 |
+# | infra-crm prod as deployed 2026-12-23, with the eight      |         |
+# |   read-guard rules (check-capacity; live measures 1,274)   |   1,285 |
 #
 # "measured" is AWS check-capacity on the rendered rule list.
 #
@@ -1583,13 +1585,16 @@ resource "aws_wafv2_web_acl" "this" {
   }
 
   # ---------------------------------------------------------------------------
-  # 200–205 — Read guard (read_guard_host): how many directory pages each client
+  # 200–207 — Read guard (read_guard_host): how many directory pages each client
   # reads on one host. ReadGuardOwn allows the site's own build. ReadGuardCrawler
-  # only counts and adds the verified label, on any host. The other four match
+  # only counts and adds the verified label, on any host. The other six match
   # only read_guard_host and requests without the verified label, and count or
-  # block by read_guard_actions; a block answers read_guard_block_status_code
-  # with Retry-After. Statements nest at most three levels of and / or / not,
-  # the provider's limit; only ReadGuardScriptShape uses the third.
+  # act by read_guard_actions; a block answers read_guard_block_status_code with
+  # Retry-After. The provider nests at most three levels of and / or / not, and
+  # two in a rate rule's scope-down; ReadGuardScriptShape and ReadGuardSpeed use
+  # all of theirs.
+  # Profile paths are matched percent-decoded: the site serves /%70erfil/<slug>/
+  # as /perfil/<slug>/.
   # ---------------------------------------------------------------------------
   dynamic "rule" {
     for_each = local.read_guard_own_enabled ? [1] : []
@@ -1705,6 +1710,8 @@ resource "aws_wafv2_web_acl" "this" {
   # A script, not a browser: a script library's user agent, a blocked crawler
   # name, no Accept, or Accept-Encoding absent or identity. An absent header is
   # "not (size >= 0)": a missing header never matches the inner statement.
+  # Static files are left out: Chrome on an iPhone asks for /icon.png with no
+  # Accept, and a static file holds nothing worth protecting.
   dynamic "rule" {
     for_each = local.read_guard_enabled ? [1] : []
     content {
@@ -1775,6 +1782,23 @@ resource "aws_wafv2_web_acl" "this" {
                       priority = 0
                       type     = "NONE"
                     }
+                  }
+                }
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                regex_match_statement {
+                  regex_string = local.static_extension_regex
+                  field_to_match {
+                    uri_path {}
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "LOWERCASE"
                   }
                 }
               }
@@ -1889,8 +1913,9 @@ resource "aws_wafv2_web_acl" "this" {
     }
   }
 
-  # A browser's user agent (naming no crawler) reading a profile without the
-  # Sec-Fetch-Mode header every current browser sends.
+  # A user agent of Chrome 100 or newer (naming no crawler, and not an app's
+  # built-in browser) reading profile data without the Sec-Fetch-Mode header
+  # Chrome sends on every https request.
   dynamic "rule" {
     for_each = local.read_guard_enabled ? [1] : []
     content {
@@ -1947,20 +1972,20 @@ resource "aws_wafv2_web_acl" "this" {
 
           statement {
             regex_match_statement {
-              regex_string = local.read_guard_profile_read_regex
+              regex_string = local.read_guard_profile_data_regex
               field_to_match {
                 uri_path {}
               }
               text_transformation {
                 priority = 0
-                type     = "NONE"
+                type     = "URL_DECODE"
               }
             }
           }
 
           statement {
             regex_match_statement {
-              regex_string = local.read_guard_browser_agent_regex
+              regex_string = local.read_guard_chrome_agent_regex
               field_to_match {
                 single_header {
                   name = "user-agent"
@@ -1977,7 +2002,7 @@ resource "aws_wafv2_web_acl" "this" {
             not_statement {
               statement {
                 regex_match_statement {
-                  regex_string = local.read_guard_crawler_word_regex
+                  regex_string = local.read_guard_not_chrome_agent_regex
                   field_to_match {
                     single_header {
                       name = "user-agent"
@@ -2102,7 +2127,12 @@ resource "aws_wafv2_web_acl" "this" {
     }
   }
 
-  # More than read_guard_speed_limit profile pages in the window from one address.
+  # More than read_guard_speed_limit reads of profile data in the window from one
+  # address. Only what opens a profile counts: a browser showing a list also sends
+  # a HEAD request for each link and preloads each profile's page data (with
+  # Next-Router-Prefetch), and one visitor's reached 138 in 10 minutes. A client
+  # that sends that header itself is not counted here; the waf-read-guard job
+  # counts it, unless it asks for page data and also loads the site's scripts.
   dynamic "rule" {
     for_each = local.read_guard_speed_enabled ? [1] : []
     content {
@@ -2155,13 +2185,47 @@ resource "aws_wafv2_web_acl" "this" {
 
               statement {
                 regex_match_statement {
-                  regex_string = local.read_guard_profile_page_regex
+                  regex_string = local.read_guard_profile_data_regex
                   field_to_match {
                     uri_path {}
                   }
                   text_transformation {
                     priority = 0
+                    type     = "URL_DECODE"
+                  }
+                }
+              }
+
+              statement {
+                byte_match_statement {
+                  search_string         = "GET"
+                  positional_constraint = "EXACTLY"
+                  field_to_match {
+                    method {}
+                  }
+                  text_transformation {
+                    priority = 0
                     type     = "NONE"
+                  }
+                }
+              }
+
+              statement {
+                not_statement {
+                  statement {
+                    size_constraint_statement {
+                      comparison_operator = "GE"
+                      size                = 0
+                      field_to_match {
+                        single_header {
+                          name = "next-router-prefetch"
+                        }
+                      }
+                      text_transformation {
+                        priority = 0
+                        type     = "NONE"
+                      }
+                    }
                   }
                 }
               }
@@ -2184,6 +2248,241 @@ resource "aws_wafv2_web_acl" "this" {
       visibility_config {
         cloudwatch_metrics_enabled = true
         metric_name                = "${local.metric_name_prefix}-read-guard-speed"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # Chrome's TLS cipher list on a connection that does not offer HTTP/2: a script
+  # imitating Chrome, whatever its user agent. Chrome offers HTTP/2 on every page
+  # request; it leaves it out only for a WebSocket, which this host does not have
+  # (exempt its path if one is ever added). The pattern names Chrome's cipher list
+  # of 2026-12: when Chrome changes that list, the rule matches nothing.
+  dynamic "rule" {
+    for_each = local.read_guard_enabled ? [1] : []
+    content {
+      name     = "ReadGuardFakeChrome"
+      priority = local.priority.read_guard_fake_chrome
+
+      action {
+        dynamic "count" {
+          for_each = var.read_guard_actions.fake_chrome == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = var.read_guard_actions.fake_chrome == "block" ? [1] : []
+          content {
+            custom_response {
+              response_code = var.read_guard_block_status_code
+              response_header {
+                name  = "Retry-After"
+                value = tostring(var.read_guard_retry_after_seconds)
+              }
+            }
+          }
+        }
+      }
+
+      statement {
+        and_statement {
+          statement {
+            byte_match_statement {
+              search_string         = var.read_guard_host
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                label_match_statement {
+                  scope = "LABEL"
+                  key   = local.read_guard_verified_label
+                }
+              }
+            }
+          }
+
+          dynamic "statement" {
+            for_each = var.read_guard_exempt_path_prefixes
+            iterator = prefix
+            content {
+              not_statement {
+                statement {
+                  byte_match_statement {
+                    search_string         = prefix.value
+                    positional_constraint = "STARTS_WITH"
+                    field_to_match {
+                      uri_path {}
+                    }
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          statement {
+            regex_match_statement {
+              regex_string = local.read_guard_fake_chrome_ja4_regex
+              field_to_match {
+                ja4_fingerprint {
+                  fallback_behavior = "NO_MATCH"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "NONE"
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-fake-chrome"
+        sampled_requests_enabled   = var.sampled_requests_enabled
+      }
+    }
+  }
+
+  # A browser's user agent (naming no crawler) opening a profile page from a
+  # cloud provider's network. Some people browse through one, so this rule never
+  # blocks: its action is WAF's silent browser check, which answers the page with
+  # a script the browser solves by itself. Only the page itself: the check cannot
+  # be solved from an API or page-data request. Before turning it on, the site's
+  # domain must be in token_domains.
+  dynamic "rule" {
+    for_each = local.read_guard_cloud_browser_enabled ? [1] : []
+    content {
+      name     = "ReadGuardCloudBrowser"
+      priority = local.priority.read_guard_cloud_browser
+
+      action {
+        dynamic "count" {
+          for_each = var.read_guard_actions.cloud_browser == "count" ? [1] : []
+          content {}
+        }
+        dynamic "challenge" {
+          for_each = var.read_guard_actions.cloud_browser == "challenge" ? [1] : []
+          content {}
+        }
+      }
+
+      statement {
+        and_statement {
+          statement {
+            byte_match_statement {
+              search_string         = var.read_guard_host
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                single_header {
+                  name = "host"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                label_match_statement {
+                  scope = "LABEL"
+                  key   = local.read_guard_verified_label
+                }
+              }
+            }
+          }
+
+          statement {
+            asn_match_statement {
+              asn_list = var.read_guard_cloud_asns
+            }
+          }
+
+          statement {
+            byte_match_statement {
+              search_string         = "GET"
+              positional_constraint = "EXACTLY"
+              field_to_match {
+                method {}
+              }
+              text_transformation {
+                priority = 0
+                type     = "NONE"
+              }
+            }
+          }
+
+          statement {
+            regex_match_statement {
+              regex_string = local.read_guard_profile_page_regex
+              field_to_match {
+                uri_path {}
+              }
+              text_transformation {
+                priority = 0
+                type     = "URL_DECODE"
+              }
+            }
+          }
+
+          statement {
+            regex_match_statement {
+              regex_string = local.read_guard_browser_agent_regex
+              field_to_match {
+                single_header {
+                  name = "user-agent"
+                }
+              }
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
+              }
+            }
+          }
+
+          statement {
+            not_statement {
+              statement {
+                regex_match_statement {
+                  regex_string = local.read_guard_crawler_word_regex
+                  field_to_match {
+                    single_header {
+                      name = "user-agent"
+                    }
+                  }
+                  text_transformation {
+                    priority = 0
+                    type     = "LOWERCASE"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${local.metric_name_prefix}-read-guard-cloud-browser"
         sampled_requests_enabled   = var.sampled_requests_enabled
       }
     }

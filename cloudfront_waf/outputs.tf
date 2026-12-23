@@ -66,5 +66,7 @@ output "rule_actions" {
     ReadGuardBrowserHeaders               = local.read_guard_enabled ? var.read_guard_actions.browser_headers : "omitted"
     ReadGuardVolume                       = local.read_guard_enabled ? var.read_guard_actions.volume : "omitted"
     ReadGuardSpeed                        = local.read_guard_speed_enabled ? var.read_guard_actions.speed : "omitted"
+    ReadGuardFakeChrome                   = local.read_guard_enabled ? var.read_guard_actions.fake_chrome : "omitted"
+    ReadGuardCloudBrowser                 = local.read_guard_cloud_browser_enabled ? var.read_guard_actions.cloud_browser : "omitted"
   }, { for entry in var.host_ip_allowlists : "BlockHost-${entry.name}-UnlistedIPs" => "block" }, { for entry in var.host_path_rate_limits : "RateLimit-${entry.name}" => entry.action }, { for entry in var.label_blocks : "LabelBlock-${entry.name}" => "block" }, { for entry in var.label_blocks : "LabelBlockExempt-${entry.name}" => "count" if length(entry.except_hosts) > 0 })
 }

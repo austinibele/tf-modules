@@ -7,8 +7,9 @@ terraform {
 
   required_providers {
     aws = {
-      source  = "hashicorp/aws"
-      version = ">= 5.73.0"
+      source = "hashicorp/aws"
+      # 5.100.0 is the first with asn_match_statement; ja4_fingerprint came in 5.90.1.
+      version = ">= 5.100.0"
     }
   }
 }

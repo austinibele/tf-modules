@@ -592,10 +592,10 @@ variable "host_path_rate_limits" {
 }
 
 # -----------------------------------------------------------------------------
-# Read guard: six rules (priorities 200 to 205) and 20 address sets that watch
+# Read guard: eight rules (priorities 200 to 207) and 20 address sets that watch
 # how many directory pages each client reads on one host. Off unless
 # read_guard_host is set. ReadGuardOwn allows the site's own build;
-# ReadGuardCrawler only counts and labels; the other four count or block by
+# ReadGuardCrawler only counts and labels; the other six count or act by
 # read_guard_actions, and block with read_guard_block_status_code.
 # -----------------------------------------------------------------------------
 
@@ -680,7 +680,7 @@ variable "read_guard_blocked_crawler_names" {
 }
 
 variable "read_guard_exempt_path_prefixes" {
-  description = "URI path prefixes ReadGuardScriptShape never matches (compared as sent, case-sensitive), for callers that carry their own credential, such as a server calling an internal API. Default empty."
+  description = "URI path prefixes ReadGuardScriptShape and ReadGuardFakeChrome never match (compared as sent, case-sensitive), for callers that carry their own credential, such as a server calling an internal API. Default empty."
   type        = list(string)
   default     = []
 
@@ -691,7 +691,7 @@ variable "read_guard_exempt_path_prefixes" {
 }
 
 variable "read_guard_speed_limit" {
-  description = "ReadGuardSpeed: more than this many profile-page requests (/perfil/<slug>) for read_guard_host from one address within read_guard_speed_window_sec. Null (default) omits ReadGuardSpeed."
+  description = "ReadGuardSpeed: more than this many GET requests for profile data (page, page data or API, without the preloads a browser sends for links on screen) for read_guard_host from one address within read_guard_speed_window_sec. Null (default) omits ReadGuardSpeed."
   type        = number
   default     = null
 
@@ -713,19 +713,33 @@ variable "read_guard_speed_window_sec" {
   }
 }
 
+variable "read_guard_cloud_asns" {
+  description = "Network numbers (ASNs) of cloud providers. ReadGuardCloudBrowser matches a browser's user agent that opens a profile page from one of them. Default empty: no ReadGuardCloudBrowser rule."
+  type        = list(number)
+  default     = []
+
+  # WAF accepts at most 100 in one statement.
+  validation {
+    condition     = length(var.read_guard_cloud_asns) <= 100 && alltrue([for asn in var.read_guard_cloud_asns : asn >= 1 && asn <= 4294967295 && floor(asn) == asn])
+    error_message = "read_guard_cloud_asns must be at most 100 whole numbers from 1 to 4294967295."
+  }
+}
+
 variable "read_guard_actions" {
-  description = "Action (count or block) of each switchable read-guard rule: script_shape (ReadGuardScriptShape), browser_headers (ReadGuardBrowserHeaders), volume (ReadGuardVolume), speed (ReadGuardSpeed). Each defaults to count."
+  description = "Action of each switchable read-guard rule, each count by default. script_shape (ReadGuardScriptShape), browser_headers (ReadGuardBrowserHeaders), volume (ReadGuardVolume), speed (ReadGuardSpeed) and fake_chrome (ReadGuardFakeChrome) take count or block; cloud_browser (ReadGuardCloudBrowser) takes count or challenge, because people behind a cloud network must be able to pass."
   type = object({
     script_shape    = optional(string, "count")
     browser_headers = optional(string, "count")
     volume          = optional(string, "count")
     speed           = optional(string, "count")
+    fake_chrome     = optional(string, "count")
+    cloud_browser   = optional(string, "count")
   })
   default = {}
 
   validation {
-    condition     = alltrue([for action in values(var.read_guard_actions) : contains(["count", "block"], action)])
-    error_message = "Each read_guard_actions value must be count or block."
+    condition     = alltrue([for rule, action in var.read_guard_actions : contains(rule == "cloud_browser" ? ["count", "challenge"] : ["count", "block"], action)])
+    error_message = "Each read_guard_actions value must be count or block, and cloud_browser count or challenge."
   }
 }
 

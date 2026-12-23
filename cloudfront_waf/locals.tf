@@ -82,6 +82,8 @@ locals {
     read_guard_browser_headers = 203
     read_guard_volume          = 204
     read_guard_speed           = 205
+    read_guard_fake_chrome     = 206
+    read_guard_cloud_browser   = 207
   }
 
   # Read guard (variables.tf "Read guard"). Every piece hangs on read_guard_enabled, which reads no sensitive
@@ -90,7 +92,10 @@ locals {
   read_guard_own_enabled     = local.read_guard_enabled && var.read_guard_own_header_name != null
   read_guard_crawler_enabled = local.read_guard_enabled && length(var.read_guard_crawler_lists) > 0
   read_guard_speed_enabled   = local.read_guard_enabled && var.read_guard_speed_limit != null
-  read_guard_verified_label  = "readguard:crawler:verified"
+
+  read_guard_cloud_browser_enabled = local.read_guard_enabled && length(var.read_guard_cloud_asns) > 0
+
+  read_guard_verified_label = "readguard:crawler:verified"
 
   # One address set per crawler list and address family, keyed "<list>-ipv4" / "<list>-ipv6".
   read_guard_crawler_sets = {
@@ -104,12 +109,22 @@ locals {
 
   read_guard_blocked_crawler_regex = length(var.read_guard_blocked_crawler_names) > 0 ? join("|", [for crawler in var.read_guard_blocked_crawler_names : replace(crawler, ".", "\\.")]) : null
 
-  # The directory's profile page, /perfil/<slug> with or without the closing slash.
-  read_guard_profile_page_regex = "^/perfil/[^/]+/?$"
-  # A profile page, the profile list API, or one profile from the API.
-  read_guard_profile_read_regex = "^/perfil/[^/]+/?$|^/api/v1/profiles(/[^/]+)?$"
+  # The paths below are matched percent-decoded.
+  # The directory's profile page: /perfil/<slug>, with or without the closing slash, or its index.html.
+  read_guard_profile_page_regex = "^/perfil/[^/]+/?(index\\.html)?$"
+  # Every path that returns a profile's data: the page; its page data, which the site's own links load (index.txt,
+  # __next._full.txt, __next.perfil.<...>.__PAGE__.txt; not __next._tree.txt, which holds only the page's layout);
+  # the profile list API; and one profile from the API.
+  read_guard_profile_data_regex = "^/perfil/[^/]+/?(index\\.(html|txt)|__next\\.(_full|[^/]*__PAGE__)\\.txt)?$|^/api/v1/profiles(/[^/]+)?/?$"
   # A browser's user agent: Mozilla/ first and a browser engine token. Matched after lowercasing.
   read_guard_browser_agent_regex = "^mozilla/.*(chrome|safari|firefox|edg|opr)/"
   # Words that put a browser-like user agent outside "a browser that names no crawler".
   read_guard_crawler_word_regex = "bot|crawl|spider|scrap|fetch|archiv|externalhit|-user|google|lighthouse|headless"
+  # Chrome 100 or newer, or a browser built on it. Matched after lowercasing.
+  read_guard_chrome_agent_regex = "^mozilla/.*chrome/[1-9][0-9][0-9]\\."
+  # A crawler word, or an Android app's built-in browser: an old one may leave out headers Chrome sends.
+  read_guard_not_chrome_agent_regex = "${local.read_guard_crawler_word_regex}|; wv\\)|version/4\\.0"
+  # JA4 of TLS 1.3 with a server name, Chrome's 15 ciphers (their hash), any number of extensions, and HTTP/1.1 as
+  # the only protocol offered. Chrome itself reads t13d15<n>h2_8daaf6152771_.
+  read_guard_fake_chrome_ja4_regex = "^t13d15[0-9][0-9]h1_8daaf6152771_"
 }
