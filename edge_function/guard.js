@@ -11,7 +11,7 @@
 // Store keys, each JSON: cfg {m: switches by rule, trust: CIDRs, deny: path prefixes}, allow:<name> (a list),
 // ban:<address> (an epoch second), names {ai: [...], script: [...]} (lowercase names to label on a form post).
 //
-// Size matters: a function is at most 10,240 bytes and the guard's budget is 4,800 (main.tf). The module
+// Size matters: a function is at most 10,240 bytes and the guard's budget is 4,900 (main.tf). The module
 // removes leading spaces and whole-line comments, so indentation and comments cost nothing; code does.
 // Plain syntax on purpose (var, function, async/await) for cloudfront-js-2.0, whose parser also refuses
 // await inside a call's arguments (f(await x)) and async closures: await only as a statement's own value
@@ -119,10 +119,11 @@ function egNames(x, n) {
 }
 
 async function edgeGuard(e) {
-  // own: a private site, which lets in only its own list. S: the header that carries the labels to the site.
-  var q = e.request, h = q.headers, G = GUARD, own = G.profile == 'private', S = 'x-edge-signals';
+  // own: a private site, which lets in only its own list. S: the header that carries the labels to the site;
+  // CloudFront reserves names such as X-Edge-* and answers 502 to a request that carries one (README).
+  var q = e.request, h = q.headers, G = GUARD, own = G.profile == 'private', S = 'x-guard-signals';
   try {
-    // A visitor's own x-edge-signals is never trusted.
+    // A visitor's own x-guard-signals is never trusted.
     delete h[S];
     if (G.only.length && G.only.indexOf(q.uri) < 0) return egNo(404);
     if (G.profile == 'off') return null;

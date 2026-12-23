@@ -29,8 +29,20 @@ function event({ uri = '/', method = 'GET', ip = '203.0.113.50', headers = {} } 
 async function run({ keys = {}, down = false, options = {}, ev = {}, rawEvent = null } = {}) {
   const lines = [];
   const handler = load(render(options).code, { kvs: store(keys, { down }), console: { log: (s) => lines.push(JSON.parse(s)) } });
-  const result = await handler(rawEvent || event(ev));
+  const input = rawEvent || event(ev), before = JSON.stringify(input.request.headers);
+  const result = await handler(input);
+  if (result && result.uri !== undefined) assertHeadersAllowed(JSON.parse(before), result.headers);
   return { result, lines };
+}
+
+// Headers a viewer-request function may not add (RESERVED), nor add, change or delete (READ_ONLY). CloudFront
+// answers 502 to the request; Node and CloudFront's own TestFunction accept it (prod, 2026-12-23: the labels'
+// first name was x-edge-signals). AWS: "Restrictions on edge functions", HTTP headers. run() checks every result.
+const RESERVED = /^(connection|expect|keep-alive|proxy-(authenticate|authorization|connection)|trailer|upgrade|x-accel-(buffering|charset|limit-rate|redirect)|x-amz-cf-.*|x-amzn-(auth|cf-billing|cf-id|cf-xff|errortype|fle-profile|header-count|header-order|lambda-integration-tag|requestid)|x-cache|x-edge-.*|x-forwarded-proto|x-real-ip|cloudfront-viewer-cert-pem|client-cert(-chain)?)$/;
+const READ_ONLY = ['cdn-loop', 'content-length', 'host', 'transfer-encoding', 'via'];
+function assertHeadersAllowed(before, after) {
+  for (const name of Object.keys(after)) assert.ok(before[name] || !RESERVED.test(name), `CloudFront reserves the header ${name}`);
+  for (const name of READ_ONLY) assert.deepEqual(after[name], before[name], `CloudFront lets no function change ${name}`);
 }
 
 const refused = (result, code = 403) => Boolean(result) && result.statusCode === code && result.headers['cache-control'].value === 'no-store';
@@ -88,17 +100,17 @@ test('T5, T13: a private site lets in only its list, and refuses when the list c
 test('T6, T16, T24: mismatched Chrome headers, AI agents and scripts are labelled, never refused', async () => {
   const keys = { cfg: cfg({ ...BLOCK_ALL, ch_mismatch: 'block' }), names: '{"ai":["claude-user","gptbot"],"script":["curl","python-requests"]}' };
   let { result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'Mozilla/5.0 Chrome/140.0.0.0 Safari/537.36', 'sec-ch-ua': '"Chromium";v="139", "Not;A=Brand";v="24"' } } });
-  assert.equal(result.headers['x-edge-signals'].value, 'ch_mismatch');
+  assert.equal(result.headers['x-guard-signals'].value, 'ch_mismatch');
   ({ result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'Mozilla/5.0 (compatible; Claude-User/1.0; +Claude-User@anthropic.com)' } } }));
-  assert.equal(result.headers['x-edge-signals'].value, 'ai:claude-user');
+  assert.equal(result.headers['x-guard-signals'].value, 'ai:claude-user');
   ({ result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'python-requests/2.31' } } }));
-  assert.equal(result.headers['x-edge-signals'].value, 'script:python-requests');
+  assert.equal(result.headers['x-guard-signals'].value, 'script:python-requests');
   ({ result } = await run({ keys, ev: { method: 'GET', headers: { 'user-agent': 'curl/8.4' } } }));
-  assert.equal(result.headers['x-edge-signals'], undefined, 'names are read on form posts only');
+  assert.equal(result.headers['x-guard-signals'], undefined, 'names are read on form posts only');
   ({ result } = await run({ keys, ev: { method: 'POST', headers: { 'user-agent': 'Mozilla/5.0 Chrome/140.0.0.0' } } }));
-  assert.equal(result.headers['x-edge-signals'], undefined, 'no sec-ch-ua, no label');
+  assert.equal(result.headers['x-guard-signals'], undefined, 'no sec-ch-ua, no label');
   ({ result } = await run({ keys, ev: { method: 'POST' } }));
-  assert.equal(result.headers['x-edge-signals'], undefined, 'no user agent, no label');
+  assert.equal(result.headers['x-guard-signals'], undefined, 'no user agent, no label');
 });
 
 test('T7, T23: the site logic runs as before, and its redirect comes back unchanged', async () => {
@@ -126,10 +138,10 @@ test('T8: a refusal writes one line with the reason, address, host, path, user a
 
 test('T9: log records and labels, off does nothing', async () => {
   let { result, lines } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, probe: 'log' }) }, ev: { uri: '/.env' } });
-  assert.equal(result.headers['x-edge-signals'].value, 'probe');
+  assert.equal(result.headers['x-guard-signals'].value, 'probe');
   assert.deepEqual([lines[0].g, lines[0].r], ['would', 'probe']);
   ({ result, lines } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, probe: 'off' }) }, ev: { uri: '/.env' } }));
-  assert.equal(result.headers['x-edge-signals'], undefined);
+  assert.equal(result.headers['x-guard-signals'], undefined);
   assert.equal(lines.length, 0);
 });
 
@@ -173,9 +185,14 @@ test('T25: only_paths answers 404 for every other path, trusted addresses includ
   assert.ok(refused((await run({ keys, options: { ...options, guard: 'off' }, ev: { uri: '/api/ba/sign-in' } })).result, 404), 'guard off');
 });
 
-test('T14: a visitor cannot send its own x-edge-signals', async () => {
-  const { result } = await run({ keys: { cfg: cfg() }, ev: { headers: { 'x-edge-signals': 'trusted' } } });
-  assert.equal(result.headers['x-edge-signals'], undefined);
+test('T14: a visitor cannot send its own x-guard-signals', async () => {
+  const { result } = await run({ keys: { cfg: cfg() }, ev: { headers: { 'x-guard-signals': 'trusted' } } });
+  assert.equal(result.headers['x-guard-signals'], undefined);
+});
+
+test('the header check refuses a name CloudFront reserves', () => {
+  assert.throws(() => assertHeadersAllowed({}, { 'x-edge-signals': { value: 'probe' } }), /reserves the header x-edge-signals/);
+  assert.throws(() => assertHeadersAllowed({ host: { value: 'a' } }, { host: { value: 'b' } }), /change host/);
 });
 
 test('T18: broken percent-encoding is no error, and the rules still run', async () => {

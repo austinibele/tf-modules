@@ -31,6 +31,13 @@ secret, then the site's own logic. Plan: CRM
   - All of one request's work is capped too (`RangeError: Instruction limit
     exceeded`): a loop over 333 escapes in a path went over. Prefer one native
     call, as `egPath` does with `decodeURIComponent`, to a loop over the input.
+  - CloudFront reserves some header names (`X-Edge-*`, `X-Cache`, `X-Real-IP`
+    and more) and answers 502 to a request a function adds one to. TestFunction
+    accepts them, so infra-shared's self-test alone can't show it: the first
+    label header, `x-edge-signals`, failed every labelled request on prod for 12
+    minutes on 2026-12-23. `run()` in the tests checks every result's headers.
+    An address on the trusted list skips the guard, so a check from one proves
+    nothing about it: read `FunctionValidationErrors` after a release.
 
 Stacks load this module, and `static_site`, at `?ref=edge-stable`. A guard
 change goes to `main`; infra-shared's self-test runs it in CloudFront's runtime;
