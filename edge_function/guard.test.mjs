@@ -3,6 +3,7 @@
 // Node is not CloudFront's runtime: infra-shared's self-test runs the deployed function there.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { render, load } from './render.mjs';
 
 const NOW = Math.floor(Date.now() / 1000);
@@ -212,4 +213,44 @@ test("T11 budget: the guard part fits 4,700 bytes, and site logic of avance.ai's
   const site = `function siteHandler(event) {\n${'  var x = 1;\n'.repeat(477)}  return event.request;\n}\n`;
   assert.ok(Buffer.byteLength(site.replace(/^[ \t]+/gm, '')) >= 5295);
   assert.ok(render({ handlerCode: site }).codeBytes <= 10240);
+});
+
+// cloudfront-js-2.0 refuses what Node accepts: "await in arguments not supported" (the first prod self-test,
+// 2026-12-23) and async closures. One line at a time: an await must not sit inside a call's open parenthesis.
+const NOT_A_CALL = new Set(['if', 'while', 'for', 'switch', 'catch', 'function', 'return', 'typeof', 'in', 'of']);
+function awaitInArguments(code) {
+  const found = [];
+  code.split('\n').forEach((line, i) => {
+    const text = line.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, '""');
+    for (const m of text.matchAll(/\bawait\b/g)) {
+      const open = [];
+      const before = text.slice(0, m.index);
+      for (let j = 0; j < before.length; j++) {
+        if (before[j] === '(') {
+          const word = /([\w$]+)\s*$/.exec(before.slice(0, j));
+          const prev = before.slice(0, j).trimEnd().slice(-1);
+          open.push(word ? !NOT_A_CALL.has(word[1]) : prev === ')' || prev === ']');
+        } else if (before[j] === ')') open.pop();
+      }
+      if (open.includes(true)) found.push(`${i + 1}: ${line.trim()}`);
+    }
+  });
+  return found;
+}
+const asyncNotTopLevel = (source) => source.split('\n').filter((l) => /\basync\b/.test(l.replace(/\/\/.*$/, '')) && !/^async function [\w$]+\(/.test(l));
+
+test('cloudfront-js-2.0 syntax: no await inside a call\'s arguments, and async only on top-level functions', () => {
+  assert.deepEqual(awaitInArguments('return JSON.parse(await kvs.get(k));\nif (post) egNames(x, await rn);\nf(a, (await b));'), [
+    '1: return JSON.parse(await kvs.get(k));',
+    '2: if (post) egNames(x, await rn);',
+    '3: f(a, (await b));',
+  ]);
+  assert.deepEqual(awaitInArguments("var v = await kvs.get(k);\nif (await x) y();\nvar s = 'f(await';"), []);
+  assert.deepEqual(asyncNotTopLevel('async function a(e) {\n  var f = async (x) => x;\n  async function b() {}\n}'), ['  var f = async (x) => x;', '  async function b() {}']);
+  for (const options of [{}, { guard: 'private', privateAllowlist: 'site' }, { originVerify: { key: 'k', header_names: ['x-origin-verify'] } }]) {
+    assert.deepEqual(awaitInArguments(render(options).code), []);
+  }
+  for (const file of ['guard.js', 'wrapper.js']) {
+    assert.deepEqual(asyncNotTopLevel(readFileSync(new URL(file, import.meta.url), 'utf8')), [], file);
+  }
 });

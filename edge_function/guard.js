@@ -13,13 +13,16 @@
 //
 // Size matters: a function is at most 10,240 bytes and the guard's budget is 4,700 (main.tf). The module
 // removes leading spaces and whole-line comments, so indentation and comments cost nothing; code does.
-// Plain syntax on purpose (var, function, async/await) for cloudfront-js-2.0.
+// Plain syntax on purpose (var, function, async/await) for cloudfront-js-2.0, whose parser also refuses
+// await inside a call's arguments (f(await x)) and async closures: await only as a statement's own value
+// (var v = await x;), and async only on top-level functions. guard.test.mjs checks both; Node accepts them.
 // Plan: CRM docs/plans/2026-12-22_0936_shared-edge-guard-function.md, item 1.2.
 
 // A store value, parsed, or null when the key is missing, the store can't be read or the value isn't JSON.
 async function egGet(k) {
   try {
-    return JSON.parse(await kvs.get(k));
+    var v = await kvs.get(k);
+    return JSON.parse(v);
   } catch (e) {
     return null;
   }
@@ -131,7 +134,8 @@ async function edgeGuard(e) {
     // Chrome's version in the user agent against sec-ch-ua: label only, whatever its switch says.
     var cv = /Chrome\/(\d+)/.exec(ua), sv = h['sec-ch-ua'] ? /"Chromium";v="(\d+)"/.exec(h['sec-ch-ua'].value) : null;
     if (cv && sv && cv[1] != sv[1] && egOn(x, 'ch_mismatch')) x.l.push('ch_mismatch');
-    if (post) egNames(x, await rn);
+    var nm = await rn;
+    if (nm) egNames(x, nm);
     if (x.w.length) egLog(x, 'would', x.w.join(','));
     if (x.l.length) h['x-edge-signals'] = { value: x.l.join(',') };
     return null;
