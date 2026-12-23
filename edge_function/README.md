@@ -13,9 +13,19 @@ secret, then the site's own logic. Plan: CRM
   store key.
 - With `guard = "off"`, no `origin_verify` and no `only_paths`, the code is
   `handler_code` unchanged.
-- The guard's budget is 4,700 bytes after compaction (leading spaces, whole-line
+- The guard's budget is 4,800 bytes after compaction (leading spaces, whole-line
   `//` comments and blank lines removed), so comments and indentation are free.
   A function is at most 10,240 bytes; the plan fails before either is passed.
+- CloudFront refuses syntax Node accepts, and Node has none of its limits; the
+  tests check what can be checked here:
+  - No `await` inside a call's arguments (`f(await x)`), and `async` only on
+    top-level functions: the parser refuses both.
+  - One request's regex work is capped, the guard and the site logic together.
+    Past the cap the function ends with `RangeError: Regex execute instruction
+    limit exceeded` (no `try` catches it), and the visitor gets an error. Each
+    match costs far more than the text scanned: a regex `split` of a browser's
+    user agent went over alone. So no regex runs once per character, token or
+    escape of the request; use `split`, `indexOf` and loops.
 
 Stacks load this module, and `static_site`, at `?ref=edge-stable`. A guard
 change goes to `main`; infra-shared's self-test runs it in CloudFront's runtime;

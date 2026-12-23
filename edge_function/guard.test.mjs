@@ -207,9 +207,9 @@ test('origin_verify: the header is set from the store after the guard, and left 
   assert.equal(result.headers['x-origin-verify'], undefined);
 });
 
-test("T11 budget: the guard part fits 4,700 bytes, and site logic of avance.ai's size (5,295 bytes compacted) still fits 10,240", () => {
+test("T11 budget: the guard part fits 4,800 bytes, and site logic of avance.ai's size (5,295 bytes compacted) still fits 10,240", () => {
   const rendered = render({ originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify'] } });
-  assert.ok(rendered.guardPartBytes <= 4700, `guard part ${rendered.guardPartBytes} bytes`);
+  assert.ok(rendered.guardPartBytes <= 4800, `guard part ${rendered.guardPartBytes} bytes`);
   const site = `function siteHandler(event) {\n${'  var x = 1;\n'.repeat(477)}  return event.request;\n}\n`;
   assert.ok(Buffer.byteLength(site.replace(/^[ \t]+/gm, '')) >= 5295);
   assert.ok(render({ handlerCode: site }).codeBytes <= 10240);
@@ -252,5 +252,54 @@ test('cloudfront-js-2.0 syntax: no await inside a call\'s arguments, and async o
   }
   for (const file of ['guard.js', 'wrapper.js']) {
     assert.deepEqual(asyncNotTopLevel(readFileSync(new URL(file, import.meta.url), 'utf8')), [], file);
+  }
+});
+
+test("CloudFront's per-request regex cap: no regex split, and no regex replace with a callback (once per match)", () => {
+  const code = render({ originVerify: { key: 'k', header_names: ['x-origin-verify'] } }).code;
+  assert.deepEqual(code.split('\n').filter((l) => /\.split\(\s*(\/|new RegExp)/.test(l) || /\.replace\([^;]*,\s*function\b/.test(l)), []);
+  assert.ok(/\.replace\([^;]*,\s*function\b/.test("u = u.replace(/%([0-9a-fA-F]{2})/g, function (m, h) {"));
+  assert.ok(/\.split\(\s*(\/|new RegExp)/.test('var t = x.ua.toLowerCase().split(/[\\s;()\\/]+/);'));
+});
+
+// The regex-free decoding and tokenizing (CloudFront's per-request regex limit, 2026-12-23) against the
+// regex versions they replaced, on random input. Not compared: whitespace other than space and tab in a user
+// agent (the old split also broke on, for example, a no-break space).
+const engine = new Function('GUARD', 'kvs', `${readFileSync(new URL('guard.js', import.meta.url), 'utf8')}\nreturn { egPath, egNames };`)({ skip: [] }, null);
+function regexPath(u) {
+  for (let k = 0; k < 2; k++) u = u.replace(/%([0-9a-fA-F]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
+  u = u.toLowerCase().replace(/\/\/+/g, '/').replace(/\/\.(?=\/|$)/g, '');
+  while (u != (u = u.replace(/\/(?!\.\.\/)[^\/]+\/\.\.(?=\/|$)/, '')));
+  return u;
+}
+function regexNames(x, n) {
+  const t = x.ua.toLowerCase().split(/[\s;()\/]+/);
+  for (const k in n) for (let i = 0; i < t.length; i++) if (n[k].indexOf(t[i]) >= 0 && x.l.indexOf(k + ':' + t[i]) < 0) x.l.push(k + ':' + t[i]);
+}
+function randomText(alphabet, max, seed) {
+  let s = seed, out = '';
+  const next = () => (s = (s * 1103515245 + 12345) % 2147483648);
+  for (let n = next() % (max + 1); n > 0; n--) out += alphabet[next() % alphabet.length];
+  return out;
+}
+
+test('egPath without a regex per escape decodes exactly as the regex did', () => {
+  const alphabet = ['%', '%', '%', '2', '5', '4', '1', '0', 'a', 'F', 'f', 'g', 'G', '/', '/', '.', '.', 'x', ' ', '\t', '+', '-', 'é'];
+  for (let seed = 1; seed <= 20000; seed++) {
+    const u = randomText(alphabet, 18, seed);
+    assert.equal(engine.egPath(u), regexPath(u), JSON.stringify(u));
+  }
+  assert.equal(engine.egPath('/a%41b'.repeat(200)), '/aab'.repeat(200));
+});
+
+test('egNames without a regex split labels exactly as the split did', () => {
+  const names = { ai: ['ab', 'b', 'claudebot'], script: ['a', 'ba', 'python-requests'] };
+  const alphabet = ['a', 'b', 'A', 'B', 'ab', ' ', ' ', '\t', ';', '(', ')', '/', '-', 'claudebot', 'python-requests', '1.0'];
+  for (let seed = 1; seed <= 20000; seed++) {
+    const ua = randomText(alphabet, 14, seed);
+    const a = { ua, l: [] }, b = { ua, l: [] };
+    engine.egNames(a, names);
+    regexNames(b, names);
+    assert.deepEqual(a.l, b.l, JSON.stringify(ua));
   }
 });

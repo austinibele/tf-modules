@@ -7,7 +7,9 @@ async function handler(e) {
   if (O) {
     try {
       var v = await kvs.get(O.key);
-      for (var i = 0; i < O.header_names.length; i++) e.request.headers[O.header_names[i]] = { value: v };
+      O.header_names.forEach(function (n) {
+        e.request.headers[n] = { value: v };
+      });
     } catch (err) {
       // No header.
     }

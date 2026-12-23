@@ -11,7 +11,7 @@
 // Store keys, each JSON: cfg {m: switches by rule, trust: CIDRs, deny: path prefixes}, allow:<name> (a list),
 // ban:<address> (an epoch second), names {ai: [...], script: [...]} (lowercase names to label on a form post).
 //
-// Size matters: a function is at most 10,240 bytes and the guard's budget is 4,700 (main.tf). The module
+// Size matters: a function is at most 10,240 bytes and the guard's budget is 4,800 (main.tf). The module
 // removes leading spaces and whole-line comments, so indentation and comments cost nothing; code does.
 // Plain syntax on purpose (var, function, async/await) for cloudfront-js-2.0, whose parser also refuses
 // await inside a call's arguments (f(await x)) and async closures: await only as a statement's own value
@@ -56,11 +56,18 @@ function egIn(ip, list) {
 
 // The path as AWS's firewall reads it: two URL decodes, lowercase, then // . and .. resolved (a leading ..
 // is kept). A broken escape is left as it is, never an error.
+// CloudFront caps the regex work of one request (RangeError: Regex execute instruction limit exceeded,
+// which ends the function: no try catches it), and each match costs far more than the text scanned. So
+// nothing here runs a regex once per escape or per character: the escapes are decoded with split.
 function egPath(u) {
   for (var k = 0; k < 2; k++) {
-    u = u.replace(/%([0-9a-fA-F]{2})/g, function (m, h) {
-      return String.fromCharCode(parseInt(h, 16));
-    });
+    var p = u.split('%');
+    for (var i = 1; i < p.length; i++) {
+      // Exactly two hex digits give 256 to 511; one digit, a space or any other character gives less or NaN.
+      var c = Number('0x1' + p[i].slice(0, 2)) - 256;
+      p[i] = c >= 0 ? String.fromCharCode(c) + p[i].slice(2) : '%' + p[i];
+    }
+    u = p.join('');
   }
   u = u.toLowerCase().replace(/\/\/+/g, '/').replace(/\/\.(?=\/|$)/g, '');
   // Remove one "segment/.." at a time until none is left.
@@ -91,9 +98,12 @@ function egHit(x, r) {
 }
 
 // Labels a declared AI agent or script library (ai:<name>, script:<name>) by a whole token of the user
-// agent: never refused.
+// agent: never refused. Tokens are split on space, tab, ; ( ) and / without a regex (see egPath): a regex
+// split of a browser's user agent alone went over CloudFront's limit.
 function egNames(x, n) {
-  var t = x.ua.toLowerCase().split(/[\s;()\/]+/);
+  var t = x.ua.toLowerCase(), s = '\t;()/';
+  for (var j = 0; j < 5; j++) t = t.split(s[j]).join(' ');
+  t = t.split(' ');
   for (var k in n) {
     for (var i = 0; i < t.length; i++) {
       if (n[k].indexOf(t[i]) >= 0 && x.l.indexOf(k + ':' + t[i]) < 0) x.l.push(k + ':' + t[i]);
@@ -132,7 +142,7 @@ async function edgeGuard(e) {
     if (!no && ua.charAt(0) == '"') no = egHit(x, 'ua_quote');
     if (no) return no;
     // Chrome's version in the user agent against sec-ch-ua: label only, whatever its switch says.
-    var cv = /Chrome\/(\d+)/.exec(ua), sv = h['sec-ch-ua'] ? /"Chromium";v="(\d+)"/.exec(h['sec-ch-ua'].value) : null;
+    var cv = /Chrome\/(\d+)/.exec(ua), sv = /"Chromium";v="(\d+)"/.exec((h['sec-ch-ua'] || {}).value);
     if (cv && sv && cv[1] != sv[1] && egOn(x, 'ch_mismatch')) x.l.push('ch_mismatch');
     var nm = await rn;
     if (nm) egNames(x, nm);
