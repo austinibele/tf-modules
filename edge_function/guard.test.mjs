@@ -292,6 +292,38 @@ test('egPath without a regex per escape decodes exactly as the regex did', () =>
   assert.equal(engine.egPath('/a%41b'.repeat(200)), '/aab'.repeat(200));
 });
 
+// The native decode gives a non-ASCII letter as itself, the regex one character per byte. No probe pattern
+// reads either, so runs of them compare as one mark, and the patterns must judge both paths alike.
+test('egPath decodes valid UTF-8 natively: ASCII and the probe verdict are as the regex gave them', () => {
+  const fold = (t) => t.replace(/[^\x00-\x7f]+/g, '¤');
+  const probe = new RegExp(`(?:${JSON.parse(/^var GUARD = (.*);$/m.exec(render().code)[1]).patterns.join(')|(?:')})`);
+  const parts = ['/', '/', '.', '..', 'a', '%2F', '%2e', '%2E', '%41', '%20', '%25', '%252e', '%252F', '%C3%A9', '%D8%A7%D9%84', '%E4%B8%AD', '%F0%9F%98%80', '%25C3%25A9', '%', '%zz', '%C3', '%FF', '.env', 'env', '.git', 'wp-admin', '%70hp', '.php', 'é'];
+  let probes = 0, native = 0;
+  for (let seed = 1; seed <= 40000; seed++) {
+    const u = '/' + randomText(parts, 9, seed);
+    const now = engine.egPath(u), before = regexPath(u);
+    assert.equal(fold(now), fold(before), JSON.stringify(u));
+    assert.equal(probe.test(now), probe.test(before), JSON.stringify(u));
+    if (probe.test(now)) probes++;
+    if (now !== before) native++;
+  }
+  assert.ok(probes > 1000 && native > 1000, `probes ${probes}, native ${native}`);
+});
+
+test("egPath does no work per escape on valid UTF-8 (CloudFront's cap on a request's work), and falls back on the rest", () => {
+  const source = readFileSync(new URL('guard.js', import.meta.url), 'utf8');
+  let calls = 0;
+  const counted = Object.assign((v) => String(v), { fromCharCode: (c) => (calls++, String.fromCharCode(c)) });
+  const { egPath } = new Function('GUARD', 'kvs', 'String', `${source}\nreturn { egPath };`)({}, null, counted);
+  assert.equal(egPath(`/ar/${'%D8%A7'.repeat(200)}`), `/ar/${'ا'.repeat(200)}`);
+  assert.equal(egPath('/_next/%5Bslug%5D'.repeat(40)), '/_next/[slug]'.repeat(40));
+  assert.equal(calls, 0);
+  // A link cut inside a letter, and a stray %: the loop, and a probe beside them is still seen.
+  assert.equal(egPath('/%2eenv/%D8'), '/.env/\u00d8'.toLowerCase());
+  assert.equal(egPath('/%2eenv/100%'), '/.env/100%');
+  assert.ok(calls > 0);
+});
+
 test('egNames without a regex split labels exactly as the split did', () => {
   const names = { ai: ['ab', 'b', 'claudebot'], script: ['a', 'ba', 'python-requests'] };
   const alphabet = ['a', 'b', 'A', 'B', 'ab', ' ', ' ', '\t', ';', '(', ')', '/', '-', 'claudebot', 'python-requests', '1.0'];

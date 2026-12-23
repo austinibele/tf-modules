@@ -58,16 +58,23 @@ function egIn(ip, list) {
 // is kept). A broken escape is left as it is, never an error.
 // CloudFront caps the regex work of one request (RangeError: Regex execute instruction limit exceeded,
 // which ends the function: no try catches it), and each match costs far more than the text scanned. So
-// nothing here runs a regex once per escape or per character: the escapes are decoded with split.
+// nothing here runs a regex once per escape or per character. It caps all work too (RangeError: Instruction
+// limit exceeded), so a path is decoded in one native call; only one that is not valid UTF-8, or has a stray
+// %, is decoded escape by escape. The native call gives an accented or Arabic letter as itself, the loop as
+// one character per byte: no probe pattern reads either, and ASCII comes out the same.
 function egPath(u) {
   for (var k = 0; k < 2; k++) {
-    var p = u.split('%');
-    for (var i = 1; i < p.length; i++) {
-      // Exactly two hex digits give 256 to 511; one digit, a space or any other character gives less or NaN.
-      var c = Number('0x1' + p[i].slice(0, 2)) - 256;
-      p[i] = c >= 0 ? String.fromCharCode(c) + p[i].slice(2) : '%' + p[i];
+    try {
+      u = decodeURIComponent(u);
+    } catch (e) {
+      var p = u.split('%');
+      for (var i = 1; i < p.length; i++) {
+        // Exactly two hex digits give 256 to 511; one digit, a space or any other character gives less or NaN.
+        var c = Number('0x1' + p[i].slice(0, 2)) - 256;
+        p[i] = c >= 0 ? String.fromCharCode(c) + p[i].slice(2) : '%' + p[i];
+      }
+      u = p.join('');
     }
-    u = p.join('');
   }
   u = u.toLowerCase().replace(/\/\/+/g, '/').replace(/\/\.(?=\/|$)/g, '');
   // Remove one "segment/.." at a time until none is left.
@@ -112,15 +119,16 @@ function egNames(x, n) {
 }
 
 async function edgeGuard(e) {
-  var q = e.request, h = q.headers, G = GUARD;
+  // own: a private site, which lets in only its own list. S: the header that carries the labels to the site.
+  var q = e.request, h = q.headers, G = GUARD, own = G.profile == 'private', S = 'x-edge-signals';
   try {
     // A visitor's own x-edge-signals is never trusted.
-    delete h['x-edge-signals'];
+    delete h[S];
     if (G.only.length && G.only.indexOf(q.uri) < 0) return egNo(404);
     if (G.profile == 'off') return null;
     var ip = e.viewer.ip, post = q.method == 'POST';
     // The reads start together; a failed read counts as a missing key.
-    var rc = egGet(G.cfg), rb = egGet('ban:' + ip), ra = G.profile == 'private' ? egGet('allow:' + G.allow) : null;
+    var rc = egGet(G.cfg), rb = egGet('ban:' + ip), ra = own ? egGet('allow:' + G.allow) : null;
     var rn = post ? egGet('names') : null;
     var cfg = await rc, ban = await rb, allow = await ra;
     var ua = h['user-agent'] ? h['user-agent'].value : '';
@@ -129,7 +137,7 @@ async function edgeGuard(e) {
     var x = { e: e, ip: ip, ua: ua, m: (cfg && cfg.m) || { probe: 'block' }, w: [], l: [] }, no = null;
     if (cfg && egIn(ip, cfg.trust)) return null;
     // A private site refuses every address not on its list, and refuses when the list can't be read.
-    if (G.profile == 'private' && !egIn(ip, allow)) {
+    if (own && !egIn(ip, allow)) {
       egLog(x, 'block', 'private');
       return egNo(403);
     }
@@ -147,13 +155,13 @@ async function edgeGuard(e) {
     var nm = await rn;
     if (nm) egNames(x, nm);
     if (x.w.length) egLog(x, 'would', x.w.join(','));
-    if (x.l.length) h['x-edge-signals'] = { value: x.l.join(',') };
+    if (x.l.length) h[S] = { value: x.l.join(',') };
     return null;
   } catch (err) {
     // The guard failed: a public site goes on to its own logic, a private site refuses. The only-paths check
     // ran before anything that can fail.
-    delete h['x-edge-signals'];
+    delete h[S];
     console.log(JSON.stringify({ g: 'err', e: String(err).slice(0, 200), v: G.version }));
-    return G.profile == 'private' ? egNo(403) : null;
+    return own ? egNo(403) : null;
   }
 }

@@ -26,6 +26,9 @@ secret, then the site's own logic. Plan: CRM
     match costs far more than the text scanned: a regex `split` of a browser's
     user agent went over alone. So no regex runs once per character, token or
     escape of the request; use `split`, `indexOf` and loops.
+  - All of one request's work is capped too (`RangeError: Instruction limit
+    exceeded`): a loop over 333 escapes in a path went over. Prefer one native
+    call, as `egPath` does with `decodeURIComponent`, to a loop over the input.
 
 Stacks load this module, and `static_site`, at `?ref=edge-stable`. A guard
 change goes to `main`; infra-shared's self-test runs it in CloudFront's runtime;
