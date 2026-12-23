@@ -132,7 +132,8 @@ test('T7: with the guard off and nothing else, the code is the site logic exactl
 test('T8: a refusal writes one line with the reason, address, host, path, user agent and version', async () => {
   const { lines } = await run({ keys: { cfg: cfg() }, ev: { uri: '/.env', ip: '203.0.113.77', headers: { 'user-agent': 'scanner' } } });
   assert.equal(lines.length, 1);
-  assert.deepEqual(Object.keys(lines[0]).sort(), ['g', 'h', 'ip', 'r', 'u', 'ua', 'v']);
+  // In this order: the waf-probe-ban job (python-lambdas, GUARD_QUERY) finds the address by the line's first three fields.
+  assert.deepEqual(Object.keys(lines[0]), ['g', 'r', 'ip', 'h', 'u', 'ua', 'v']);
   assert.deepEqual([lines[0].ip, lines[0].h, lines[0].u, lines[0].ua, lines[0].v], ['203.0.113.77', 'example.org', '/.env', 'scanner', render().version]);
 });
 
