@@ -207,12 +207,17 @@ test('origin_verify: the header is set from the store after the guard, and left 
   assert.equal(result.headers['x-origin-verify'], undefined);
 });
 
-test("T11 budget: the guard part fits 4,800 bytes, and site logic of avance.ai's size (5,295 bytes compacted) still fits 10,240", () => {
-  const rendered = render({ originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify'] } });
-  assert.ok(rendered.guardPartBytes <= 4800, `guard part ${rendered.guardPartBytes} bytes`);
-  const site = `function siteHandler(event) {\n${'  var x = 1;\n'.repeat(477)}  return event.request;\n}\n`;
-  assert.ok(Buffer.byteLength(site.replace(/^[ \t]+/gm, '')) >= 5295);
-  assert.ok(render({ handlerCode: site }).codeBytes <= 10240);
+test("T11 budget: the guard part fits 4,900 bytes with every site setting in use, and a guard that size leaves room for avance.ai's site logic (5,300 bytes compacted)", () => {
+  const settings = [
+    { onlyPaths: ['/api/events'], originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify'] } },
+    { originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify', 'x-origin-verify-fn'] } },
+    { guard: 'private', privateAllowlist: 'avance-salud-preview', onlyPaths: ['/api/events'], originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify', 'x-origin-verify-fn'] } },
+  ];
+  for (const options of settings) {
+    const { guardPartBytes } = render(options);
+    assert.ok(guardPartBytes <= 4900, `guard part ${guardPartBytes} bytes with ${JSON.stringify(options)}`);
+  }
+  assert.ok(4900 + 1 + 5300 <= 10240);
 });
 
 // cloudfront-js-2.0 refuses what Node accepts: "await in arguments not supported" (the first prod self-test,

@@ -13,8 +13,10 @@ secret, then the site's own logic. Plan: CRM
   store key.
 - With `guard = "off"`, no `origin_verify` and no `only_paths`, the code is
   `handler_code` unchanged.
-- The guard's budget is 4,800 bytes after compaction (leading spaces, whole-line
+- The guard's budget is 4,900 bytes after compaction (leading spaces, whole-line
   `//` comments and blank lines removed), so comments and indentation are free.
+  It includes the site's own settings (`only_paths`, header names), so a site
+  that uses them all is the one that reaches it first; test T11 renders it.
   A function is at most 10,240 bytes; the plan fails before either is passed.
 - CloudFront refuses syntax Node accepts, and Node has none of its limits; the
   tests check what can be checked here:

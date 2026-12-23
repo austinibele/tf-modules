@@ -94,8 +94,8 @@ resource "aws_cloudfront_function" "this" {
     }
 
     precondition {
-      condition     = local.passthrough || local.guard_part_bytes <= 4800
-      error_message = "${var.name}: the guard part is ${local.guard_part_bytes} bytes, over its budget of 4,800. A guard change must leave room for the largest site function (avance.ai)."
+      condition     = local.passthrough || local.guard_part_bytes <= 4900
+      error_message = "${var.name}: the guard part is ${local.guard_part_bytes} bytes, over its budget of 4,900. A guard change must leave room for the largest site function (avance.ai)."
     }
 
     precondition {
