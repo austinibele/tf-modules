@@ -24,7 +24,11 @@ secret, then the site's own logic. Plan: CRM
     `// @origin` or `// @off` is only in the functions that use that setting.
   - The trusted list (`cfg.trust`) takes single addresses, compared as text. Ranges
     work on a private site's list, whose code only private sites carry.
-  - The guard's budget is 4,200 bytes after compaction (tags, leading spaces,
+  - A long list is one store key per lookup, never a value to search: `net:<a.b>`
+    holds the third numbers of the listed `a.b.*.0/24` networks, so 59,000 of them
+    cost each request one read. A short list of words is one text
+    (`cfg.scan_names`), smaller than a JSON list.
+  - The guard's budget is 4,500 bytes after compaction (tags, leading spaces,
     whole-line `//` comments and blank lines removed), with every setting in use;
     test T11 renders it. A function is at most 10,240 bytes. The plan fails before
     either is passed.
@@ -52,6 +56,11 @@ secret, then the site's own logic. Plan: CRM
 Stacks load this module, and `static_site`, at `?ref=edge-stable`. A guard
 change goes to `main`; infra-shared's self-test runs it in CloudFront's runtime;
 then `edge-stable` moves to that commit.
+
+The store changes before the sites' guards do, so a new form of a value gets a new
+name (`scan_names` after `scan`). A guard that reads the old name then finds
+nothing and lets everyone through; reading the new form under the old name, it
+would refuse everyone.
 
 Tests, in Node (not CloudFront's runtime):
 

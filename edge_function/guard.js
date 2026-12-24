@@ -9,9 +9,10 @@
 //   EG_ALLOW    private sites: the store key allow:<name>, the addresses let in
 //   EG_ONLY     with only_paths: every other path answers 404
 //   EG_ORIGIN   with origin_verify: the store key and the headers wrapper.js sets
-// Store keys, each JSON: cfg {m: switches by rule, trust: single addresses (a.b.c.d/32, IPv6 /128), scan: names
-// in a path that only scanners ask for}, allow:<name> (a list of ranges), ban:<address> (an epoch second),
-// names {ai: [...], script: [...]} (lowercase names to label on a form post).
+// Store keys, each JSON: cfg {m: switches by rule, trust: single addresses (a.b.c.d/32, IPv6 /128), scan_names:
+// names in a path that only scanners ask for, one text with a space between them, trap: the hidden link's path},
+// allow:<name> (a list of ranges), ban:<address> (an epoch second), net:<a.b> (the third numbers of the listed
+// networks a.b.*.0/24, IPv4 only), names {ai: [...], script: [...]} (lowercase names to label on a form post).
 //
 // A line that ends in "// @private", "// @only", "// @origin" or "// @off" is kept only in a function that uses
 // that setting. The module removes the tags, leading spaces and whole-line comments: only code costs anything.
@@ -99,10 +100,11 @@ async function edgeGuard(e) {
     if (EG_ONLY.indexOf(q.uri) < 0) return egNo(404); // @only
     return null; // @off
     var ip = e.viewer.ip, l = [];
-    // The reads start together; a failed read counts as a missing key.
-    var rc = egGet(EG_CFG), rb = egGet('ban:' + ip), rn = q.method == 'POST' ? egGet('names') : null;
+    // The reads start together; a failed read counts as a missing key. An IPv6 address has no net: key.
+    var o = ip.split('.'), rc = egGet(EG_CFG), rb = egGet('ban:' + ip), rx = egGet('net:' + o[0] + '.' + o[1]);
+    var rn = q.method == 'POST' ? egGet('names') : null;
     var ra = egGet(EG_ALLOW); // @private
-    var cfg = await rc, ban = await rb;
+    var cfg = await rc, ban = await rb, net = await rx;
     cfg = cfg || {};
     var ua = h['user-agent'] ? h['user-agent'].value : '';
     // A trusted address passes every check. One comparison per address, no ranges: every site pays for this line.
@@ -115,15 +117,19 @@ async function edgeGuard(e) {
       return egNo(403); // @private
     } // @private
     // m: the switches. When cfg can't be read only probes are refused, as AWS's firewall does; no bans, no
-    // trusted list. end: cfg.scan's names are looked for anywhere in the path with a / added at its end, so
+    // trusted list. end: cfg.scan_names are looked for anywhere in the path with a / added at its end, so
     // ".sql/" is the end of a file's name and "/.env" the start of one. A text search, no regex (see egPath).
     // /.well-known is the one hidden folder a site serves.
-    var m = cfg.m || { probe: 'block' }, path = egPath(q.uri), s = cfg.scan || [], i = s.length;
+    var m = cfg.m || { probe: 'block' }, path = egPath(q.uri), s = cfg.scan_names ? cfg.scan_names.split(' ') : [], i = s.length;
     var end = (path + '/').replace('/.well-known/', '/');
     while (i-- && end.indexOf(s[i]) < 0);
     // The rules, in order. Switch block: the first that matches refuses, with one log line. log: label it, and
-    // one line names them all. Anything else: nothing.
-    var hit = { ban: ban > Date.now() / 1000, probe: EG_PROBE.test(path), scan: i >= 0, ua_quote: ua.charAt(0) == '"' };
+    // one line names them all. Anything else: nothing. net: a network on a public list of networks run by
+    // criminals. trap: the link no person sees, which robots.txt asks every crawler to leave alone.
+    var hit = {
+      ban: ban > Date.now() / 1000, net: (net || []).indexOf(+o[2]) >= 0, trap: path == cfg.trap,
+      probe: EG_PROBE.test(path), scan: i >= 0, ua_quote: ua.charAt(0) == '"'
+    };
     for (var r in hit) {
       if (hit[r] && m[r] == 'block') {
         egLog(e, 'block', r, ua);

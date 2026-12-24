@@ -28,12 +28,13 @@ const arg = (name, fallback) => {
   return i < 0 ? fallback : process.argv[i + 1];
 };
 
-// Mock data, the size of the real thing: about 57 names and 840 bytes of switches.
+// Mock data, the size of the real thing: about 57 names and 840 bytes of switches. scan is the list as versions
+// before 2026-12-24 read it; the current one reads scan_names.
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 const SCAN = ['/.env', '/.ssh', '/.npmrc', '/.docker', '/.kube', '/.vscode', '/.idea', '/.ds_store', '.sql/', '.sql.gz/', '.bak/', '.old/', '.swp/', '.pem/', '.key/', '.tar.gz/', 'backup.zip/', 'dump.zip/', 'id_rsa',
   ...Array.from({ length: 38 }, (_, i) => `/scanner-${String.fromCharCode(97 + (i % 26))}${i}/`)];
 export const STORE = {
-  cfg: JSON.stringify({ v: 1, m: { ban: 'log', ch_mismatch: 'log', probe: 'log', scan: 'log', ua_quote: 'log' }, scan: SCAN, trust: ['198.51.100.7/32', '192.0.2.128/25', '2001:db8::7'] }),
+  cfg: JSON.stringify({ v: 1, m: { ban: 'log', ch_mismatch: 'log', probe: 'log', scan: 'log', ua_quote: 'log' }, scan: SCAN, scan_names: SCAN.join(' '), trust: ['198.51.100.7/32', '192.0.2.128/25', '2001:db8::7'] }),
   names: JSON.stringify({
     ai: ['gptbot', 'oai-searchbot', 'chatgpt-user', 'oai-adsbot', 'claudebot', 'claude-user', 'claude-searchbot', 'anthropic-ai', 'perplexitybot', 'perplexity-user'],
     script: ['curl', 'wget', 'python-requests', 'python-urllib', 'aiohttp', 'go-http-client', 'node-fetch', 'undici', 'axios', 'okhttp', 'java', 'scrapy', 'httpx', 'got', 'deno', 'bun'],
@@ -153,11 +154,12 @@ function randomCases(seed) {
     'calibraci%C3%B3n', '%D8%A7%D9%84', 'layout-0a1b.js', 'a', 'php', 'env', 'wpx', 'xmlrpcs', 'package.jsonx', '..', '.', '...', '%2e%2e', '%2E', '%252e%252e', '%', '%zz', '%C3', '%FF', '%2f', '%252f', ' ', '%00', '%0a', 'É'];
   const twist = (w) => pick([(x) => x, (x) => x, (x) => x, (x) => x.toUpperCase(), (x) => x.replace(/[a-z]/, (c) => `%${c.charCodeAt(0).toString(16)}`), (x) => x.replace(/[./]/, (c) => `%25${c.charCodeAt(0).toString(16)}`)])(w);
   const ips = ['203.0.113.50', '203.0.113.66', '198.51.100.7', '198.51.100.8', '192.0.2.5', '192.0.2.200', '191.104.0.1', '191.112.0.0', '2001:db8::7', '2001:db8::8', '10.0.0.1'];
+  const both = (scan) => ({ scan, scan_names: scan.join(' ') });
   const uaParts = ['Mozilla/5.0', '(Windows NT 10.0; Win64; x64)', 'Chrome/140.0.0.0', 'Chrome/139.0.0.0', 'Safari/537.36', 'GPTBot/1.2', '(compatible; Claude-User/1.0; +x@y)', 'curl/8.4', 'python-requests/2.31', 'notcurl', 'curl', 'Chrome/', 'node', '\t', ';', '"Mozilla'];
   return () => {
     const mode = () => pick(['block', 'block', 'log', 'log', 'off', undefined]);
     const m = {}; for (const rule of ['ban', 'probe', 'scan', 'ua_quote', 'ch_mismatch']) { const v = mode(); if (v) m[rule] = v; }
-    const cfg = pick([1, 1, 1, 1, 1, 1, 1, 0]) ? JSON.stringify({ v: 1, ...(next() < 0.95 ? { m } : {}), ...(next() < 0.9 ? { trust: some(['198.51.100.7/32', '192.0.2.5/32', '2001:db8::7/128', '10.0.0.1/32'], 3) } : {}), ...(next() < 0.9 ? { scan: some([...SCAN.slice(0, 19), '/.', '~/'], 12) } : {}) }) : pick([undefined, 'not json', 'null']);
+    const cfg = pick([1, 1, 1, 1, 1, 1, 1, 0]) ? JSON.stringify({ v: 1, ...(next() < 0.95 ? { m } : {}), ...(next() < 0.9 ? { trust: some(['198.51.100.7/32', '192.0.2.5/32', '2001:db8::7/128', '10.0.0.1/32'], 3) } : {}), ...(next() < 0.9 ? both(some([...SCAN.slice(0, 19), '/.', '~/'], 12)) : {}) }) : pick([undefined, 'not json', 'null']);
     const store = { 'x-origin-verify': next() < 0.9 ? 'mock' : undefined, cfg, names: next() < 0.9 ? STORE.names : undefined, 'allow:site': pick([undefined, '[]', '["191.104.0.0/13","192.0.2.128/25","2001:db8::8/128"]', '["203.0.113.50/32","2001:db8::7","0.0.0.0/0"]', '["198.51.100.0/24"]', '["198.51.100.6/31","192.0.2.4/30"]']),
       'ban:203.0.113.66': pick(['4102444800', '1', 'x']), 'ban:2001:db8::8': '4102444800' };
     const ev = request(`${pick(['/', '/', '/', ''])}${some(words, 5).map(twist).join(pick(['/', '/', '/', '//', '']))}${pick(['', '', '/'])}`, { ip: pick(ips), method: pick(['GET', 'GET', 'POST']), ua: some(uaParts, 5).join(pick([' ', ' ', ''])),

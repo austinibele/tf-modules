@@ -110,8 +110,8 @@ resource "aws_cloudfront_function" "this" {
     }
 
     precondition {
-      condition     = local.passthrough || local.guard_part_bytes <= 4200
-      error_message = "${var.name}: the guard part is ${local.guard_part_bytes} bytes, over its budget of 4,200. Loading the code is most of what the guard costs a quiet site (README, bench.mjs)."
+      condition     = local.passthrough || local.guard_part_bytes <= 4500
+      error_message = "${var.name}: the guard part is ${local.guard_part_bytes} bytes, over its budget of 4,500. Loading the code is most of what the guard costs a quiet site (README, bench.mjs)."
     }
 
     precondition {

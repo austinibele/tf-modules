@@ -158,7 +158,7 @@ test('T9: log records and labels, off does nothing', async () => {
 
 // The list itself is infra-shared's (edge_guard_config.tf); these names stand for each form an entry takes.
 const SCAN = ['/.', '~/', '.sql/', '.zip/', '/env.js/', 'config.js/', 'credentials.json/', '/_profiler', '/cvs/root/'];
-const scanCfg = (mode = 'block', scan = SCAN) => ({ cfg: cfg({ ...BLOCK_ALL, scan: mode }, { scan }) });
+const scanCfg = (mode = 'block', scan = SCAN) => ({ cfg: cfg({ ...BLOCK_ALL, scan: mode }, { scan_names: scan.join(' ') }) });
 
 test('T26 scan: a name on the list is refused wherever the path holds it, after decoding and lowercasing', async () => {
   const uris = ['/.npmrc', '/es/.docker/config.json', '/backup.sql', '/BACKUP.ZIP', '/old/site.zip/', '/%2essh/id_rsa', '/%252essh/key',
@@ -187,7 +187,7 @@ test('T26 scan: log records it, and no switch, no list or an empty list refuses 
   assert.equal(result.headers['x-guard-signals'].value, 'scan');
   assert.deepEqual([lines[0].g, lines[0].r], ['would', 'scan']);
   // The guard's release and the store's list land at different times: either alone does nothing.
-  for (const keys of [{ cfg: cfg(BLOCK_ALL, { scan: SCAN }) }, { cfg: cfg({ ...BLOCK_ALL, scan: 'block' }) }, scanCfg('block', [])]) {
+  for (const keys of [{ cfg: cfg(BLOCK_ALL, { scan_names: SCAN.join(' ') }) }, { cfg: cfg({ ...BLOCK_ALL, scan: 'block' }) }, scanCfg('block', [])]) {
     ({ result, lines } = await run({ keys, ev: { uri: '/backup.sql' } }));
     assert.equal(result.uri, '/backup.sql');
     assert.deepEqual(lines, []);
@@ -195,8 +195,71 @@ test('T26 scan: log records it, and no switch, no list or an empty list refuses 
   // A path both rules know is the probe rule's, which the ban job counts; a trusted address passes.
   ({ lines } = await run({ keys: scanCfg(), ev: { uri: '/.env' } }));
   assert.equal(lines[0].r, 'probe');
-  ({ result } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, scan: 'block' }, { scan: SCAN, trust: ['203.0.113.50/32'] }) }, ev: { uri: '/backup.sql' } }));
+  ({ result } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, scan: 'block' }, { scan_names: SCAN.join(' '), trust: ['203.0.113.50/32'] }) }, ev: { uri: '/backup.sql' } }));
   assert.equal(result.uri, '/backup.sql');
+});
+
+const netKeys = (mode, nets, extra = {}) => ({ cfg: cfg({ ...BLOCK_ALL, net: mode }), ...nets, ...extra });
+
+test('net: an address in a listed network is refused, its neighbours and every IPv6 address pass', async () => {
+  const nets = { 'net:198.18': '[0,16,255]', 'net:1.10': '[1]' };
+  for (const ip of ['198.18.0.1', '198.18.16.255', '198.18.255.9', '1.10.1.200']) {
+    const { result, lines } = await run({ keys: netKeys('block', nets), ev: { ip, uri: '/about' } });
+    assert.ok(refused(result), ip);
+    assert.deepEqual([lines.length, lines[0].g, lines[0].r], [1, 'block', 'net'], ip);
+  }
+  for (const ip of ['198.18.1.1', '198.18.160.1', '198.18.6.1', '198.19.0.1', '11.0.1.1', '1.101.1.1', '110.1.1.1', '1.10.10.1', '2001:db8::1', '::1', '1::10']) {
+    const { result, lines } = await run({ keys: netKeys('block', nets), ev: { ip, uri: '/about' } });
+    assert.equal(result.uri, '/about', ip);
+    assert.deepEqual(lines, [], ip);
+  }
+});
+
+test('net: log records it, no switch does nothing, a trusted address passes, a private site still refuses outsiders', async () => {
+  const nets = { 'net:198.18': '[0]' }, ev = { ip: '198.18.0.1', uri: '/about' };
+  let { result, lines } = await run({ keys: netKeys('log', nets), ev });
+  assert.equal(result.headers['x-guard-signals'].value, 'net');
+  assert.deepEqual([lines[0].g, lines[0].r], ['would', 'net']);
+  ({ result, lines } = await run({ keys: { cfg: cfg(), ...nets }, ev }));
+  assert.equal(result.uri, '/about');
+  assert.deepEqual(lines, []);
+  ({ result } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, net: 'block' }, { trust: ['198.18.0.1/32'] }), ...nets }, ev }));
+  assert.equal(result.uri, '/about');
+  const options = { guard: 'private', privateAllowlist: 'previews' };
+  ({ lines } = await run({ keys: netKeys('block', nets, { 'allow:previews': '["198.18.0.0/24"]' }), options, ev }));
+  assert.equal(lines[0].r, 'net', 'a listed network on a private list is still refused');
+  ({ lines } = await run({ keys: netKeys('block', nets, { 'allow:previews': '[]' }), options, ev }));
+  assert.equal(lines[0].r, 'private');
+});
+
+test('trap: only the hidden link itself, however it is written, and nothing when no trap is set', async () => {
+  const trapCfg = (mode, extra = { trap: '/all-pages.html' }) => ({ cfg: cfg({ ...BLOCK_ALL, trap: mode }, extra) });
+  for (const uri of ['/all-pages.html', '//ALL-pages.html', '/a/../all%2Dpages.html']) {
+    const { result, lines } = await run({ keys: trapCfg('block'), ev: { uri } });
+    assert.ok(refused(result), uri);
+    assert.deepEqual([lines.length, lines[0].g, lines[0].r], [1, 'block', 'trap'], uri);
+  }
+  for (const uri of ['/', '/robots.txt', '/es/all-pages.html', '/all-pages', '/all-pages.html2', '/all-pages.html/', '/all-pages.html/x', '/undefined']) {
+    const { result, lines } = await run({ keys: trapCfg('block'), ev: { uri } });
+    assert.equal(result.uri, uri);
+    assert.deepEqual(lines, [], uri);
+  }
+  const { result, lines } = await run({ keys: trapCfg('log'), ev: { uri: '/all-pages.html' } });
+  assert.equal(result.headers['x-guard-signals'].value, 'trap');
+  assert.deepEqual([lines[0].g, lines[0].r], ['would', 'trap']);
+  for (const uri of ['/', '/undefined', '/all-pages.html']) assert.equal((await run({ keys: trapCfg('block', {}), ev: { uri } })).result.uri, uri);
+});
+
+// A guard and the store's lists are released at different times. A version from before scan_names must find no
+// list rather than read the text letter by letter, where "/" is in every path (hence the new name).
+test('scan: the list under its old name is not read, and neither form refuses an ordinary page', async () => {
+  for (const extra of [{ scan: SCAN }, { scan_names: '' }, {}]) {
+    for (const uri of ['/', '/about', '/backup.sql']) {
+      const { result, lines } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, scan: 'block' }, extra) }, ev: { uri } });
+      assert.equal(result.uri, uri);
+      assert.deepEqual(lines, []);
+    }
+  }
 });
 
 test('T12, T21: an unreadable store keeps a public site open but probes are still refused', async () => {
@@ -278,12 +341,12 @@ test('origin_verify: the header is set from the store after the guard, and left 
   assert.equal(result.headers['x-origin-verify'], undefined);
 });
 
-test('T11 budget: the guard part fits its 4,200 bytes with every site setting in use, 3,600 on a public site', () => {
+test('T11 budget: the guard part fits its 4,500 bytes with every site setting in use, 3,800 on a public site', () => {
   const origin = { key: 'x-origin-verify', header_names: ['x-origin-verify', 'x-origin-verify-fn'] };
-  assert.ok(render({ originVerify: origin }).guardPartBytes <= 3600);
-  assert.ok(render({ onlyPaths: ['/api/events'], originVerify: origin }).guardPartBytes <= 3600);
-  assert.ok(render({ guard: 'private', privateAllowlist: 'avance-salud-preview', onlyPaths: ['/api/events'], originVerify: origin }).guardPartBytes <= 4200);
-  assert.ok(readFileSync(new URL('main.tf', import.meta.url), 'utf8').includes('local.guard_part_bytes <= 4200'));
+  assert.ok(render({ originVerify: origin }).guardPartBytes <= 3800);
+  assert.ok(render({ onlyPaths: ['/api/events'], originVerify: origin }).guardPartBytes <= 3800);
+  assert.ok(render({ guard: 'private', privateAllowlist: 'avance-salud-preview', onlyPaths: ['/api/events'], originVerify: origin }).guardPartBytes <= 4500);
+  assert.ok(readFileSync(new URL('main.tf', import.meta.url), 'utf8').includes('local.guard_part_bytes <= 4500'));
 });
 
 test('a function holds only the code of the settings it uses, and no tag', () => {
