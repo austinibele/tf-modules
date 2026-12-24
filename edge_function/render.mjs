@@ -34,7 +34,6 @@ export function render({
   guard = 'public',
   storeArn = 'arn:aws:cloudfront::000000000000:key-value-store/test',
   privateAllowlist = null,
-  skipRules = [],
   configKey = 'cfg',
   onlyPaths = [],
   originVerify = null,
@@ -45,18 +44,35 @@ export function render({
   const wrapperSource = read('wrapper.js');
   const patterns = edgeRulesPatterns();
   const version = createHash('sha256').update([guardSource, wrapperSource, jsonencode(patterns)].join('\n')).digest('hex').slice(0, 8);
-  const settings = { version, cfg: configKey, profile: guard, allow: privateAllowlist, skip: skipRules, only: onlyPaths, patterns };
+  const start = '(^|/)';
+  const probe = [
+    `${start}(${patterns.filter((p) => p.startsWith(start)).map((p) => p.slice(start.length)).join('|')})`,
+    ...patterns.filter((p) => !p.startsWith(start)),
+  ].join('|').split('/').join('\\/');
+  const settings = [
+    `EG_VERSION = ${JSON.stringify(version)}`,
+    `EG_CFG = ${JSON.stringify(configKey)}`,
+    `EG_PROBE = /${probe}/`,
+    guard === 'private' ? `EG_ALLOW = ${JSON.stringify(`allow:${privateAllowlist}`)}` : null,
+    onlyPaths.length > 0 ? `EG_ONLY = ${jsonencode(onlyPaths)}` : null,
+    originVerify === null ? null : `EG_ORIGIN = ${jsonencode(originVerify)}`,
+  ].filter((s) => s !== null).join(', ');
+  const unused = ['none', guard === 'private' ? null : 'private', onlyPaths.length > 0 ? null : 'only', originVerify === null ? 'origin' : null, guard === 'off' ? null : 'off'].filter((t) => t !== null);
+  const engineKept = `${guardSource}\n${wrapperSource}`
+    .replace(new RegExp(`^.*// @(${unused.join('|')})\\n`, 'gm'), '')
+    .replace(/ *\/\/ @[a-z]+$/gm, '');
   const handlerSource = handlerCode ? handlerCode : 'function siteHandler(event) {\n  return event.request;\n}\n';
-  const engineCompact = compact(`${guardSource}\n${wrapperSource}`);
+  const engineCompact = compact(engineKept);
   const handlerCompact = handlerSource.includes('`') ? handlerSource : compact(handlerSource);
   const storeImport = storeArn === null ? 'var kvs = null;' : "import cf from 'cloudfront';\nvar kvs = cf.kvs();";
-  const guardPart = [storeImport, `var GUARD = ${jsonencode(settings)};`, `var ORIGIN_VERIFY = ${jsonencode(originVerify)};`, engineCompact].join('\n');
+  const guardPart = [storeImport, `var ${settings};`, engineCompact].join('\n');
   const code = passthrough ? handlerSource : `${guardPart}\n${handlerCompact}`;
   return { code, version, passthrough, codeBytes: Buffer.byteLength(code), guardPartBytes: Buffer.byteLength(guardPart) };
 }
 
-// Loads rendered code in Node with a fake store and console. Returns the function's handler.
+// Loads rendered code in Node with a fake store and console. Returns the function's handler. Strict, as the
+// deployed code is (its import makes it a module): there an assignment to an undeclared name is an error.
 export function load(code, { kvs = null, console: logger = { log() {} } } = {}) {
   const body = code.replace("import cf from 'cloudfront';\nvar kvs = cf.kvs();", '');
-  return new Function('kvs', 'console', `${body}\nreturn handler;`)(kvs, logger);
+  return new Function('kvs', 'console', `'use strict';\n${body}\nreturn handler;`)(kvs, logger);
 }

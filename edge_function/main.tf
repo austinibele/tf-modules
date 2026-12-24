@@ -30,21 +30,38 @@ locals {
   # Two functions with the same version run the same guard: nobody raises a number by hand.
   guard_version = substr(sha256(join("\n", [local.guard_source, local.wrapper_source, jsonencode(local.patterns)])), 0, 8)
 
-  settings = {
-    version  = local.guard_version
-    cfg      = var.config_key
-    profile  = var.guard
-    allow    = var.private_allowlist
-    skip     = var.skip_rules
-    only     = var.only_paths
-    patterns = local.patterns
-  }
+  # The patterns as one regular expression. Nearly all begin with (^|/): written once, a path is tried against
+  # them only after a slash. split and join, because replace() reads a "/" as the mark of a pattern.
+  probe_start = "(^|/)"
+  probe = join("\\/", split("/", join("|", concat(
+    ["${local.probe_start}(${join("|", [for p in local.patterns : substr(p, length(local.probe_start), -1) if startswith(p, local.probe_start)])})"],
+    [for p in local.patterns : p if !startswith(p, local.probe_start)],
+  ))))
+
+  settings = join(", ", compact([
+    "EG_VERSION = ${jsonencode(local.guard_version)}",
+    "EG_CFG = ${jsonencode(var.config_key)}",
+    "EG_PROBE = /${local.probe}/",
+    var.guard == "private" ? "EG_ALLOW = ${jsonencode("allow:${coalesce(var.private_allowlist, "missing")}")}" : "",
+    length(var.only_paths) > 0 ? "EG_ONLY = ${jsonencode(var.only_paths)}" : "",
+    var.origin_verify == null ? "" : "EG_ORIGIN = ${jsonencode(var.origin_verify)}",
+  ]))
+
+  # A line tagged "// @<setting>" is only in the functions that use that setting: code a site never runs would
+  # still be loaded each time it starts. "none" keeps the pattern valid when every setting is in use.
+  unused_tags = join("|", compact([
+    "none",
+    var.guard == "private" ? "" : "private",
+    length(var.only_paths) > 0 ? "" : "only",
+    var.origin_verify == null ? "origin" : "",
+    var.guard == "off" ? "" : "off",
+  ]))
 
   handler_source = var.handler_code == null || var.handler_code == "" ? "function siteHandler(event) {\n  return event.request;\n}\n" : var.handler_code
 
   # Compact: leading spaces and tabs, whole-line // comments and blank lines removed. Text holding a
   # backtick (a template literal, whose lines are data) is left as it is.
-  engine_text    = "${local.guard_source}\n${local.wrapper_source}"
+  engine_text    = replace(replace("${local.guard_source}\n${local.wrapper_source}", "/(?m)^.*// @(${local.unused_tags})\\n/", ""), "/(?m) *// @[a-z]+$/", "")
   engine_compact = replace(replace(replace(local.engine_text, "/(?m)^[ \\t]+/", ""), "/(?m)^//[^\\n]*\\n/", ""), "/\\n\\n+/", "\n")
   handler_compact = (
     strcontains(local.handler_source, "`") ? local.handler_source :
@@ -54,8 +71,7 @@ locals {
   store_import = var.store_arn == null ? "var kvs = null;" : "import cf from 'cloudfront';\nvar kvs = cf.kvs();"
   guard_part = join("\n", [
     local.store_import,
-    "var GUARD = ${jsonencode(local.settings)};",
-    "var ORIGIN_VERIFY = ${jsonencode(var.origin_verify)};",
+    "var ${local.settings};",
     local.engine_compact,
   ])
 
@@ -94,8 +110,8 @@ resource "aws_cloudfront_function" "this" {
     }
 
     precondition {
-      condition     = local.passthrough || local.guard_part_bytes <= 4900
-      error_message = "${var.name}: the guard part is ${local.guard_part_bytes} bytes, over its budget of 4,900. A guard change must leave room for the largest site function (avance.ai)."
+      condition     = local.passthrough || local.guard_part_bytes <= 4200
+      error_message = "${var.name}: the guard part is ${local.guard_part_bytes} bytes, over its budget of 4,200. Loading the code is most of what the guard costs a quiet site (README, bench.mjs)."
     }
 
     precondition {

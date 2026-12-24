@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { render, load } from './render.mjs';
+import { edgeRulesPatterns, render, load } from './render.mjs';
 
 const NOW = Math.floor(Date.now() / 1000);
 const BLOCK_ALL = { ban: 'block', probe: 'block', ua_quote: 'block', ch_mismatch: 'log' };
@@ -79,9 +79,19 @@ test('T3: a user agent that starts with a quotation mark is refused', async () =
 });
 
 test('T4: a trusted address passes every check, private sites included', async () => {
-  const keys = { cfg: cfg(BLOCK_ALL, { trust: ['198.51.100.0/24'] }), 'allow:previews': '[]', 'ban:198.51.100.7': String(NOW + 60) };
-  const { result } = await run({ keys, options: { guard: 'private', privateAllowlist: 'previews' }, ev: { ip: '198.51.100.7', uri: '/.env' } });
-  assert.equal(result.uri, '/.env');
+  for (const [ip, entry] of [['198.51.100.7', '198.51.100.7/32'], ['2001:db8::7', '2001:db8::7/128']]) {
+    const keys = { cfg: cfg(BLOCK_ALL, { trust: ['192.0.2.1/32', entry] }), 'allow:previews': '[]', [`ban:${ip}`]: String(NOW + 60) };
+    const { result } = await run({ keys, options: { guard: 'private', privateAllowlist: 'previews' }, ev: { ip, uri: '/.env' } });
+    assert.equal(result.uri, '/.env', ip);
+  }
+});
+
+// Ranges cost every public site code that only private sites need. infra-shared refuses a range on the trusted
+// list at plan time; if one got there, it would trust nobody rather than too many.
+test('T4: the trusted list takes single addresses, and a range on it trusts nobody', async () => {
+  for (const [ip, entry] of [['198.51.100.7', '198.51.100.0/24'], ['198.51.100.7', '198.51.100.70/32'], ['98.51.100.7', '198.51.100.7/32']]) {
+    assert.ok(refused((await run({ keys: { cfg: cfg(BLOCK_ALL, { trust: [entry] }) }, ev: { ip, uri: '/.env' } })).result), `${ip} ${entry}`);
+  }
 });
 
 test('T5, T13: a private site lets in only its list, and refuses when the list cannot be read', async () => {
@@ -146,11 +156,6 @@ test('T9: log records and labels, off does nothing', async () => {
   assert.equal(lines.length, 0);
 });
 
-test('skip_rules: a skipped rule never applies, whatever the switch', async () => {
-  const { result } = await run({ keys: { cfg: cfg() }, options: { skipRules: ['probe'] }, ev: { uri: '/.env' } });
-  assert.equal(result.uri, '/.env');
-});
-
 // The list itself is infra-shared's (edge_guard_config.tf); these names stand for each form an entry takes.
 const SCAN = ['/.', '~/', '.sql/', '.zip/', '/env.js/', 'config.js/', 'credentials.json/', '/_profiler', '/cvs/root/'];
 const scanCfg = (mode = 'block', scan = SCAN) => ({ cfg: cfg({ ...BLOCK_ALL, scan: mode }, { scan }) });
@@ -212,7 +217,7 @@ test('T12, T21: an unreadable store keeps a public site open but probes are stil
 
 test('T25: only_paths answers 404 for every other path, trusted addresses included', async () => {
   const options = { onlyPaths: ['/api/events'] };
-  const keys = { cfg: cfg(BLOCK_ALL, { trust: ['198.51.100.0/24'] }) };
+  const keys = { cfg: cfg(BLOCK_ALL, { trust: ['198.51.100.9/32'] }) };
   assert.equal((await run({ keys, options, ev: { uri: '/api/events' } })).result.uri, '/api/events');
   assert.equal((await run({ keys, options, ev: { uri: '/api/events', method: 'OPTIONS' } })).result.uri, '/api/events');
   for (const ip of ['203.0.113.5', '198.51.100.9']) {
@@ -254,6 +259,17 @@ test('IPv4 ranges: /13 and /32 match by prefix', async () => {
   for (const ip of ['191.112.0.0', '191.103.255.255', '190.65.53.13']) assert.ok(refused((await run({ keys, options, ev: { ip } })).result), ip);
 });
 
+test('IPv4 ranges: every prefix length lets in its first and last address and not the ones beside them', async () => {
+  const text = (n) => [24, 16, 8, 0].map((b) => Math.floor(n / 2 ** b) % 256).join('.');
+  const options = { guard: 'private', privateAllowlist: 'previews' };
+  for (let bits = 1; bits <= 32; bits++) {
+    const size = 2 ** (32 - bits), first = Math.floor((((172 * 256 + 20) * 256 + 77) * 256 + 133) / size) * size, last = first + size - 1;
+    const keys = { cfg: cfg(), 'allow:previews': JSON.stringify([`${text(first)}/${bits}`]) };
+    for (const n of [first, last]) assert.equal((await run({ keys, options, ev: { ip: text(n) } })).result.uri, '/', `${text(n)} /${bits}`);
+    for (const n of [first - 1, last + 1]) if (n >= 0 && n < 2 ** 32) assert.ok(refused((await run({ keys, options, ev: { ip: text(n) } })).result), `${text(n)} /${bits}`);
+  }
+});
+
 test('origin_verify: the header is set from the store after the guard, and left off when the read fails', async () => {
   const options = { originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify'] } };
   let { result } = await run({ keys: { cfg: cfg(), 'x-origin-verify': 'secret-value' }, options });
@@ -262,17 +278,39 @@ test('origin_verify: the header is set from the store after the guard, and left 
   assert.equal(result.headers['x-origin-verify'], undefined);
 });
 
-test("T11 budget: the guard part fits 4,900 bytes with every site setting in use, and a guard that size leaves room for avance.ai's site logic (5,300 bytes compacted)", () => {
-  const settings = [
-    { onlyPaths: ['/api/events'], originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify'] } },
-    { originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify', 'x-origin-verify-fn'] } },
-    { guard: 'private', privateAllowlist: 'avance-salud-preview', onlyPaths: ['/api/events'], originVerify: { key: 'x-origin-verify', header_names: ['x-origin-verify', 'x-origin-verify-fn'] } },
-  ];
-  for (const options of settings) {
-    const { guardPartBytes } = render(options);
-    assert.ok(guardPartBytes <= 4900, `guard part ${guardPartBytes} bytes with ${JSON.stringify(options)}`);
+test('T11 budget: the guard part fits its 4,200 bytes with every site setting in use, 3,600 on a public site', () => {
+  const origin = { key: 'x-origin-verify', header_names: ['x-origin-verify', 'x-origin-verify-fn'] };
+  assert.ok(render({ originVerify: origin }).guardPartBytes <= 3600);
+  assert.ok(render({ onlyPaths: ['/api/events'], originVerify: origin }).guardPartBytes <= 3600);
+  assert.ok(render({ guard: 'private', privateAllowlist: 'avance-salud-preview', onlyPaths: ['/api/events'], originVerify: origin }).guardPartBytes <= 4200);
+  assert.ok(readFileSync(new URL('main.tf', import.meta.url), 'utf8').includes('local.guard_part_bytes <= 4200'));
+});
+
+test('a function holds only the code of the settings it uses, and no tag', () => {
+  const holds = (options, name) => render(options).code.includes(name);
+  const every = { guard: 'private', privateAllowlist: 'site', onlyPaths: ['/api/events'], originVerify: { key: 'k', header_names: ['x-origin-verify'] } };
+  for (const name of ['EG_ALLOW', 'egIn', 'egNet', "'private'", 'EG_ONLY', 'EG_ORIGIN']) {
+    assert.ok(holds(every, name), name);
+    assert.ok(!holds({}, name), name);
   }
-  assert.ok(4900 + 1 + 5300 <= 10240);
+  assert.ok(!/\/\/ @/.test(render(every).code) && !/\/\/ @/.test(render().code));
+  for (const file of ['guard.js', 'wrapper.js']) {
+    for (const [, tag] of readFileSync(new URL(file, import.meta.url), 'utf8').matchAll(/ \/\/ @([a-z]+)$/gm)) assert.ok(['private', 'only', 'origin', 'off'].includes(tag), tag);
+  }
+});
+
+// render.mjs builds the text by hand as main.tf does. These are main.tf's own expressions, run here.
+test('render.mjs keeps and strips the same lines as main.tf', () => {
+  const tf = readFileSync(new URL('main.tf', import.meta.url), 'utf8');
+  const engine = /^ {2}engine_text += (.*)$/m.exec(tf)[1];
+  const [, keepPattern, tagPattern] = /^replace\(replace\("\$\{local\.guard_source\}\\n\$\{local\.wrapper_source\}", "\/(.*?)\/", ""\), "\/(.*?)\/", ""\)$/.exec(engine);
+  const source = ['guard.js', 'wrapper.js'].map((f) => readFileSync(new URL(f, import.meta.url), 'utf8')).join('\n');
+  const toJs = (pattern) => new RegExp(JSON.parse(`"${pattern}"`).replace('(?m)', ''), 'gm');
+  const compact = (t) => t.replace(/^[ \t]+/gm, '').replace(/^\/\/[^\n]*\n/gm, '').replace(/\n\n+/g, '\n');
+  for (const [options, unused] of [[{}, 'none|private|only|origin|off'], [{ guard: 'private', privateAllowlist: 'a' }, 'none|only|origin|off'], [{ guard: 'off', onlyPaths: ['/a'] }, 'none|private|origin']]) {
+    const text = compact(source.replace(toJs(keepPattern.replace('${local.unused_tags}', unused)), '').replace(toJs(tagPattern), ''));
+    assert.ok(render(options).code.includes(text), JSON.stringify(options));
+  }
 });
 
 // cloudfront-js-2.0 refuses what Node accepts: "await in arguments not supported" (the first prod self-test,
@@ -325,7 +363,7 @@ test("CloudFront's per-request regex cap: no regex split, and no regex replace w
 // The regex-free decoding and tokenizing (CloudFront's per-request regex limit, 2026-12-23) against the
 // regex versions they replaced, on random input. Not compared: whitespace other than space and tab in a user
 // agent (the old split also broke on, for example, a no-break space).
-const engine = new Function('GUARD', 'kvs', `${readFileSync(new URL('guard.js', import.meta.url), 'utf8')}\nreturn { egPath, egNames };`)({ skip: [] }, null);
+const engine = new Function('kvs', `${readFileSync(new URL('guard.js', import.meta.url), 'utf8')}\nreturn { egPath };`)(null);
 function regexPath(u) {
   for (let k = 0; k < 2; k++) u = u.replace(/%([0-9a-fA-F]{2})/g, (m, h) => String.fromCharCode(parseInt(h, 16)));
   u = u.toLowerCase().replace(/\/\/+/g, '/').replace(/\/\.(?=\/|$)/g, '');
@@ -356,7 +394,7 @@ test('egPath without a regex per escape decodes exactly as the regex did', () =>
 // reads either, so runs of them compare as one mark, and the patterns must judge both paths alike.
 test('egPath decodes valid UTF-8 natively: ASCII and the probe verdict are as the regex gave them', () => {
   const fold = (t) => t.replace(/[^\x00-\x7f]+/g, '¤');
-  const probe = new RegExp(`(?:${JSON.parse(/^var GUARD = (.*);$/m.exec(render().code)[1]).patterns.join(')|(?:')})`);
+  const probe = new RegExp(`(?:${edgeRulesPatterns().join(')|(?:')})`);
   const parts = ['/', '/', '.', '..', 'a', '%2F', '%2e', '%2E', '%41', '%20', '%25', '%252e', '%252F', '%C3%A9', '%D8%A7%D9%84', '%E4%B8%AD', '%F0%9F%98%80', '%25C3%25A9', '%', '%zz', '%C3', '%FF', '.env', 'env', '.git', 'wp-admin', '%70hp', '.php', 'é'];
   let probes = 0, native = 0;
   for (let seed = 1; seed <= 40000; seed++) {
@@ -370,11 +408,29 @@ test('egPath decodes valid UTF-8 natively: ASCII and the probe verdict are as th
   assert.ok(probes > 1000 && native > 1000, `probes ${probes}, native ${native}`);
 });
 
+test('the one probe expression matches what the patterns match one by one', () => {
+  const rendered = new Function(`return ${/EG_PROBE = (\/.*\/)[,;]/.exec(render().code)[1]};`)();
+  const patterns = edgeRulesPatterns().map((p) => new RegExp(p));
+  const names = ['.env', '.git', '.svn', '.hg', '.aws/credentials', 'proc/self/environ', 'proc/12/environ', 'proc//environ', 'etc/passwd', 'etc/shadow', 'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
+    'next.config.js', 'next.config.mjs', 'next.config.css', 'serverless.yml', 'serverless.yaml', 'terraform.tfstate', 'terraform.tfstate.backup', '.tfvars', 'x.tfvars', 'x.tfvars.json', 'vendor/phpunit/phpunit/src/util/php/eval-stdin.php',
+    'vendor/phpunit/phpunit/util/php/eval-stdin.php', 'wp-config.php', '.htaccess', '.htpasswd', 'composer.json', 'composer.lock', 'auth.json', 'appsettings.json', 'appsettings.dev.json', 'appsettings.a/b.json', 'index.php', 'index.php7',
+    'index.php77', '.php', 'wp-admin', 'wp-content', 'wp-includes', 'wp-json', 'wp-other', 'wordpress', 'wp', 'cgi-bin', 'xmlrpc', 'about', 'app.js'];
+  const before = ['', '/', '//', 'a', '/a', '/a/', 'a/', '/a/b/', '.', '/.', '/-', '/wp/', '/x.php/'], after = ['', '/', '/a', '//', 'a', '.', '.a', '.json', '/x.php', '-', '7', ' ', '\n'];
+  let paths = 0, matches = 0;
+  for (const name of names) for (const x of before) for (const y of after) {
+    const path = x + name + y, expected = patterns.some((p) => p.test(path));
+    assert.equal(rendered.test(path), expected, JSON.stringify(path));
+    paths++;
+    if (expected) matches++;
+  }
+  assert.ok(matches > 1500 && paths - matches > 1500, `${matches} of ${paths} match`);
+});
+
 test("egPath does no work per escape on valid UTF-8 (CloudFront's cap on a request's work), and falls back on the rest", () => {
   const source = readFileSync(new URL('guard.js', import.meta.url), 'utf8');
   let calls = 0;
   const counted = Object.assign((v) => String(v), { fromCharCode: (c) => (calls++, String.fromCharCode(c)) });
-  const { egPath } = new Function('GUARD', 'kvs', 'String', `${source}\nreturn { egPath };`)({}, null, counted);
+  const { egPath } = new Function('kvs', 'String', `${source}\nreturn { egPath };`)(null, counted);
   assert.equal(egPath(`/ar/${'%D8%A7'.repeat(200)}`), `/ar/${'ا'.repeat(200)}`);
   assert.equal(egPath('/_next/%5Bslug%5D'.repeat(40)), '/_next/[slug]'.repeat(40));
   assert.equal(calls, 0);
@@ -384,14 +440,22 @@ test("egPath does no work per escape on valid UTF-8 (CloudFront's cap on a reque
   assert.ok(calls > 0);
 });
 
-test('egNames without a regex split labels exactly as the split did', () => {
+test('labels without a regex split name what the split did', async () => {
   const names = { ai: ['ab', 'b', 'claudebot'], script: ['a', 'ba', 'python-requests'] };
   const alphabet = ['a', 'b', 'A', 'B', 'ab', ' ', ' ', '\t', ';', '(', ')', '/', '-', 'claudebot', 'python-requests', '1.0'];
+  const handler = load(render().code, { kvs: store({ cfg: cfg(), names: JSON.stringify(names) }) });
+  let labelled = 0;
   for (let seed = 1; seed <= 20000; seed++) {
-    const ua = randomText(alphabet, 14, seed);
-    const a = { ua, l: [] }, b = { ua, l: [] };
-    engine.egNames(a, names);
-    regexNames(b, names);
-    assert.deepEqual(a.l, b.l, JSON.stringify(ua));
+    const ua = randomText(alphabet, 14, seed), expected = { ua, l: [] };
+    regexNames(expected, names);
+    const { headers } = await handler(event({ method: 'POST', headers: { 'user-agent': ua } }));
+    const labels = headers['x-guard-signals'] ? headers['x-guard-signals'].value.split(',') : [];
+    assert.deepEqual(labels.sort(), expected.l.sort(), JSON.stringify(ua));
+    if (labels.length) labelled++;
   }
+  assert.ok(labelled > 2000, `labelled ${labelled}`);
+});
+
+test('the code runs in strict mode, as CloudFront runs it: an undeclared name is an error', () => {
+  assert.throws(() => load('function siteHandler() {}\nfunction handler() { undeclared = 1; }')(), ReferenceError);
 });

@@ -38,17 +38,6 @@ variable "config_key" {
   default     = "cfg"
 }
 
-variable "skip_rules" {
-  description = "Rules this function never applies, whatever the store's switches say."
-  type        = list(string)
-  default     = []
-
-  validation {
-    condition     = alltrue([for rule in var.skip_rules : contains(["ban", "probe", "scan", "ua_quote", "ch_mismatch"], rule)])
-    error_message = "skip_rules takes ban, probe, scan, ua_quote and ch_mismatch."
-  }
-}
-
 variable "only_paths" {
   description = "When set, every other path answers 404 before any other step, trusted addresses included. It has no switch. For a distribution that sends every path to a shared origin (the CRM's stream hosts)."
   type        = list(string)

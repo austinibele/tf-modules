@@ -13,11 +13,21 @@ secret, then the site's own logic. Plan: CRM
   store key.
 - With `guard = "off"`, no `origin_verify` and no `only_paths`, the code is
   `handler_code` unchanged.
-- The guard's budget is 4,900 bytes after compaction (leading spaces, whole-line
-  `//` comments and blank lines removed), so comments and indentation are free.
-  It includes the site's own settings (`only_paths`, header names), so a site
-  that uses them all is the one that reaches it first; test T11 renders it.
-  A function is at most 10,240 bytes; the plan fails before either is passed.
+- Less code is the point. On a site that has not had a visitor lately CloudFront
+  loads the function first, and that is most of what the guard costs there: on
+  2026-12-24 quiet sites used 65 to 94% of CloudFront's time limit, the busy one
+  38%, and a function that answered 404 before its first store read still used 52
+  to 94%. Shorter names save bytes and no time; less code saves both.
+  - Measure a change with `bench.mjs`: bytes and time against an earlier commit,
+    in two engines without a JIT. Read the ratio, never the microseconds.
+  - A line of `guard.js` or `wrapper.js` that ends in `// @private`, `// @only`,
+    `// @origin` or `// @off` is only in the functions that use that setting.
+  - The trusted list (`cfg.trust`) takes single addresses, compared as text. Ranges
+    work on a private site's list, whose code only private sites carry.
+  - The guard's budget is 4,200 bytes after compaction (tags, leading spaces,
+    whole-line `//` comments and blank lines removed), with every setting in use;
+    test T11 renders it. A function is at most 10,240 bytes. The plan fails before
+    either is passed.
 - CloudFront refuses syntax Node accepts, and Node has none of its limits; the
   tests check what can be checked here:
   - No `await` inside a call's arguments (`f(await x)`), and `async` only on
@@ -47,6 +57,19 @@ Tests, in Node (not CloudFront's runtime):
 
 ```bash
 node --test terraform/modules/edge_function/guard.test.mjs
+```
+
+A change that should decide nothing differently: random requests through both
+versions, every difference printed (none is a pass).
+
+```bash
+node terraform/modules/edge_function/bench.mjs --decisions 200000 --against <commit>
+```
+
+Size and speed against an earlier commit (about 20 seconds):
+
+```bash
+node terraform/modules/edge_function/bench.mjs --against <commit>
 ```
 
 `render.mjs` builds the function's text as `main.tf` does, for the tests and the
