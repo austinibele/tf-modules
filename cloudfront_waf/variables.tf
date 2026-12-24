@@ -652,7 +652,7 @@ variable "read_guard_crawler_lists" {
 }
 
 variable "read_guard_script_agent_regex" {
-  description = "User-agent regex of script libraries (lowercase; matched after lowercasing the user agent). One of the checks of ReadGuardScriptShape. Null (default) leaves the check out."
+  description = "User-agent regex of script libraries (lowercase; matched after lowercasing the user agent). One of the checks of ReadGuardScriptShape. Null (default) leaves the check out; with read_guard_host set, this or read_guard_blocked_crawler_names is needed."
   type        = string
   default     = null
 

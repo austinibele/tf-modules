@@ -19,13 +19,13 @@
 # | Label blocks (label_blocks), each pair                     |  ~20-40 |
 # | Probe ban rule (probe_ban_enabled)                         |      ~2 |
 # | Read guard (read_guard_host) with infra-crm's 9 crawler    |         |
-# |   lists, all eight rules (check-capacity)                  |    ~195 |
+# |   lists, all eight rules (check-capacity)                  |    ~215 |
 # | infra-crm prod, every option on, no read guard (measured)  |   1,708 |
 # | infra-crm prod plus the read guard (measured 2026-12-04)   |   1,862 |
 # | infra-crm prod without the six watch rules and the label   |         |
 # |   blocks (check-capacity)                                  |   1,238 |
 # | infra-crm prod as deployed 2026-12-23, with the eight      |         |
-# |   read-guard rules (check-capacity; live measures 1,274)   |   1,285 |
+# |   read-guard rules (check-capacity; live measures 1,293)   |   1,304 |
 #
 # "measured" is AWS check-capacity on the rendered rule list.
 #
@@ -1708,8 +1708,12 @@ resource "aws_wafv2_web_acl" "this" {
   }
 
   # A script, not a browser: a script library's user agent, a blocked crawler
-  # name, no Accept, or Accept-Encoding absent or identity. An absent header is
-  # "not (size >= 0)": a missing header never matches the inner statement.
+  # name, or a browser's user agent with no Accept, or with Accept-Encoding absent
+  # or identity. An absent header is "not (size >= 0)": a missing header never
+  # matches the inner statement. The headers are asked only of a client that says
+  # it is a browser: apps that fetch a link preview from a person's own phone or
+  # computer (WhatsApp, Superhuman) leave some out, and so do crawlers that give
+  # their name.
   # Static files are left out: Chrome on an iPhone asks for /icon.png with no
   # Accept, and a static file holds nothing worth protecting.
   dynamic "rule" {
@@ -1799,6 +1803,71 @@ resource "aws_wafv2_web_acl" "this" {
                   text_transformation {
                     priority = 0
                     type     = "LOWERCASE"
+                  }
+                }
+              }
+            }
+          }
+
+          statement {
+            or_statement {
+              statement {
+                regex_match_statement {
+                  regex_string = local.read_guard_browser_agent_regex
+
+                  field_to_match {
+                    single_header {
+                      name = "user-agent"
+                    }
+                  }
+
+                  text_transformation {
+                    priority = 0
+                    type     = "LOWERCASE"
+                  }
+                }
+              }
+
+              dynamic "statement" {
+                for_each = var.read_guard_script_agent_regex != null ? [var.read_guard_script_agent_regex] : []
+                iterator = agent_regex
+
+                content {
+                  regex_match_statement {
+                    regex_string = agent_regex.value
+
+                    field_to_match {
+                      single_header {
+                        name = "user-agent"
+                      }
+                    }
+
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
+                  }
+                }
+              }
+
+              dynamic "statement" {
+                for_each = local.read_guard_blocked_crawler_regex != null ? [local.read_guard_blocked_crawler_regex] : []
+                iterator = crawler_regex
+
+                content {
+                  regex_match_statement {
+                    regex_string = crawler_regex.value
+
+                    field_to_match {
+                      single_header {
+                        name = "user-agent"
+                      }
+                    }
+
+                    text_transformation {
+                      priority = 0
+                      type     = "LOWERCASE"
+                    }
                   }
                 }
               }
@@ -2253,11 +2322,13 @@ resource "aws_wafv2_web_acl" "this" {
     }
   }
 
-  # Chrome's TLS cipher list on a connection that does not offer HTTP/2: a script
-  # imitating Chrome, whatever its user agent. Chrome offers HTTP/2 on every page
-  # request; it leaves it out only for a WebSocket, which this host does not have
-  # (exempt its path if one is ever added). The pattern names Chrome's cipher list
-  # of 2026-12: when Chrome changes that list, the rule matches nothing.
+  # A browser's user agent and Chrome's TLS cipher list on a connection that does
+  # not offer HTTP/2: a script imitating Chrome. Brave Search's crawler connects the
+  # same way under its own name, so the rule asks for a browser's user agent too.
+  # Chrome offers HTTP/2 on every page request; it leaves it out only for a
+  # WebSocket, which this host does not have (exempt its path if one is ever
+  # added). The pattern names Chrome's cipher list of 2026-12: when Chrome changes
+  # that list, the rule matches nothing.
   dynamic "rule" {
     for_each = local.read_guard_enabled ? [1] : []
     content {
@@ -2330,6 +2401,23 @@ resource "aws_wafv2_web_acl" "this" {
                     }
                   }
                 }
+              }
+            }
+          }
+
+          statement {
+            regex_match_statement {
+              regex_string = local.read_guard_browser_agent_regex
+
+              field_to_match {
+                single_header {
+                  name = "user-agent"
+                }
+              }
+
+              text_transformation {
+                priority = 0
+                type     = "LOWERCASE"
               }
             }
           }
@@ -2497,6 +2585,12 @@ resource "aws_wafv2_web_acl" "this" {
   tags = var.tags
 
   lifecycle {
+    # ReadGuardScriptShape lists the user agents it looks at in an or_statement, which needs two.
+    precondition {
+      condition     = !local.read_guard_enabled || var.read_guard_script_agent_regex != null || local.read_guard_blocked_crawler_regex != null
+      error_message = "read_guard_host needs read_guard_script_agent_regex or read_guard_blocked_crawler_names."
+    }
+
     precondition {
       condition     = local.rate_based_rule_count <= local.rate_based_rule_limit
       error_message = "This web ACL would hold ${local.rate_based_rule_count} rate-based rules and AWS allows ${local.rate_based_rule_limit}: HardDynamicRate and SoftDynamicRate when dynamic_rate_rules_enabled, StaticObservationRate when static_observation_rule_enabled, RateLimitBetterAuth when better_auth_rate_enabled, ReadGuardSpeed when read_guard_host and read_guard_speed_limit are set, and one per host_path_rate_limits entry. Give an entry several hosts instead of adding entries."
