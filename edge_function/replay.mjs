@@ -50,7 +50,7 @@ async function guard(row) {
   const isPrivate = Object.prototype.hasOwnProperty.call(privateHosts, host);
   // A row with no address: an address on the trusted list when the firewall let it in as trusted, else one on no list.
   const ip = row['httpRequest.clientIp'] || (row.terminatingRuleId === 'AllowTrustedIPs' && trust.length ? trust[0].split('/')[0] : NEUTRAL_IP);
-  const keys = { cfg: JSON.stringify({ v: 1, m: SWITCHES, trust, scan: config.scan || [] }), 'allow:replay': JSON.stringify(privateHosts[host] || []) };
+  const keys = { cfg: JSON.stringify({ v: 1, m: SWITCHES, trust, scan_names: (config.scan || []).join(' ') }), 'allow:replay': JSON.stringify(privateHosts[host] || []) };
   if (row.terminatingRuleId === 'BlockProbeBan') keys[`ban:${ip}`] = '4102444800';
   const kvs = { get: (k) => (k in keys ? Promise.resolve(keys[k]) : Promise.reject(new Error('Key not found'))) };
   const lines = [];
