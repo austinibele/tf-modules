@@ -8,7 +8,8 @@
 //   GUARD.skip      rules this function never applies
 //   GUARD.only      when not empty, every other path answers 404
 //   GUARD.patterns  the probe patterns from module edge_rules
-// Store keys, each JSON: cfg {m: switches by rule, trust: CIDRs, deny: path prefixes}, allow:<name> (a list),
+// Store keys, each JSON: cfg {m: switches by rule, trust: CIDRs, scan: names in a path that only
+// scanners ask for}, allow:<name> (a list),
 // ban:<address> (an epoch second), names {ai: [...], script: [...]} (lowercase names to label on a form post).
 //
 // Size matters: a function is at most 10,240 bytes and the guard's budget is 4,900 (main.tf). The module
@@ -133,21 +134,26 @@ async function edgeGuard(e) {
     var rn = post ? egGet('names') : null;
     var cfg = await rc, ban = await rb, allow = await ra;
     var ua = h['user-agent'] ? h['user-agent'].value : '';
+    cfg = cfg || {};
     // x: the request's state. m: the switches. When cfg can't be read only probes are refused, as AWS's
     // firewall does; no bans, no trusted list.
-    var x = { e: e, ip: ip, ua: ua, m: (cfg && cfg.m) || { probe: 'block' }, w: [], l: [] }, no = null;
-    if (cfg && egIn(ip, cfg.trust)) return null;
+    var x = { e: e, ip: ip, ua: ua, m: cfg.m || { probe: 'block' }, w: [], l: [] }, no = null;
+    if (egIn(ip, cfg.trust)) return null;
     // A private site refuses every address not on its list, and refuses when the list can't be read.
     if (own && !egIn(ip, allow)) {
       egLog(x, 'block', 'private');
       return egNo(403);
     }
     if (ban > Date.now() / 1000) no = egHit(x, 'ban');
-    var path = egPath(q.uri), deny = (cfg && cfg.deny) || [];
+    var path = egPath(q.uri);
     if (!no && new RegExp('(?:' + G.patterns.join(')|(?:') + ')').test(path)) no = egHit(x, 'probe');
-    if (!no && deny.some(function (d) {
-      return path.indexOf(d) == 0;
-    })) no = egHit(x, 'deny');
+    // cfg.scan: each name is looked for anywhere in the path with a / added at its end, so ".sql/" is the end
+    // of a file's name and "/.env" the start of one. A text search, no regex (see egPath). /.well-known is the
+    // one hidden folder a site serves.
+    path = (path + '/').replace('/.well-known/', '/');
+    if (!no && (cfg.scan || []).some(function (d) {
+      return path.indexOf(d) >= 0;
+    })) no = egHit(x, 'scan');
     if (!no && ua.charAt(0) == '"') no = egHit(x, 'ua_quote');
     if (no) return no;
     // Chrome's version in the user agent against sec-ch-ua: label only, whatever its switch says.

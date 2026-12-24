@@ -3,8 +3,9 @@
 // the firewall allowed, which the guard would refuse. Node, against the rendered function (render.mjs).
 //
 // Usage: node replay.mjs <config.json> <rows.jsonl>... > report.json
-//   config.json  { "trust": [CIDR...], "private": { "<host>": [CIDR...] } }: the trusted list and each
-//                private host's allow list, as the store holds them (infra-shared edge_guard_config.tf).
+//   config.json  { "trust": [CIDR...], "private": { "<host>": [CIDR...] }, "scan": ["<name>"...] }: the trusted list, each
+//                private host's allow list and the scan names, as the store holds them (infra-shared
+//                edge_guard_config.tf). Without scan that rule is off.
 //   rows.jsonl   one Logs Insights result row per line (stats ... by ...), with any of the fields
 //                host, httpRequest.uri, httpRequest.clientIp, httpRequest.httpMethod, terminatingRuleId,
 //                action, and n (the row's count). A missing uri is "/", a missing address a documentation one.
@@ -28,7 +29,7 @@ import { render, load } from './render.mjs';
 
 const OWN_RULES = /^(HighConfidencePath|BlockProbeBan|BlockHost-.+)$/;
 const NEUTRAL_IP = '203.0.113.200';
-const SWITCHES = { ban: 'block', probe: 'block', deny: 'block', ua_quote: 'block', ch_mismatch: 'log' };
+const SWITCHES = { ban: 'block', probe: 'block', scan: 'block', ua_quote: 'block', ch_mismatch: 'log' };
 
 const [configPath, ...files] = process.argv.slice(2);
 if (!configPath || files.length === 0) {
@@ -49,7 +50,7 @@ async function guard(row) {
   const isPrivate = Object.prototype.hasOwnProperty.call(privateHosts, host);
   // A row with no address: an address on the trusted list when the firewall let it in as trusted, else one on no list.
   const ip = row['httpRequest.clientIp'] || (row.terminatingRuleId === 'AllowTrustedIPs' && trust.length ? trust[0].split('/')[0] : NEUTRAL_IP);
-  const keys = { cfg: JSON.stringify({ v: 1, m: SWITCHES, trust, deny: [] }), 'allow:replay': JSON.stringify(privateHosts[host] || []) };
+  const keys = { cfg: JSON.stringify({ v: 1, m: SWITCHES, trust, scan: config.scan || [] }), 'allow:replay': JSON.stringify(privateHosts[host] || []) };
   if (row.terminatingRuleId === 'BlockProbeBan') keys[`ban:${ip}`] = '4102444800';
   const kvs = { get: (k) => (k in keys ? Promise.resolve(keys[k]) : Promise.reject(new Error('Key not found'))) };
   const lines = [];

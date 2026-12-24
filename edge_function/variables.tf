@@ -44,8 +44,8 @@ variable "skip_rules" {
   default     = []
 
   validation {
-    condition     = alltrue([for rule in var.skip_rules : contains(["ban", "probe", "deny", "ua_quote", "ch_mismatch"], rule)])
-    error_message = "skip_rules takes ban, probe, deny, ua_quote and ch_mismatch."
+    condition     = alltrue([for rule in var.skip_rules : contains(["ban", "probe", "scan", "ua_quote", "ch_mismatch"], rule)])
+    error_message = "skip_rules takes ban, probe, scan, ua_quote and ch_mismatch."
   }
 }
 

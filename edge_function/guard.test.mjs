@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { render, load } from './render.mjs';
 
 const NOW = Math.floor(Date.now() / 1000);
-const BLOCK_ALL = { ban: 'block', probe: 'block', deny: 'block', ua_quote: 'block', ch_mismatch: 'log' };
+const BLOCK_ALL = { ban: 'block', probe: 'block', ua_quote: 'block', ch_mismatch: 'log' };
 
 // A fake store: get(key) resolves the value, or rejects as CloudFront does for a missing key.
 function store(keys = {}, { down = false } = {}) {
@@ -17,7 +17,7 @@ function store(keys = {}, { down = false } = {}) {
 }
 
 function cfg(m = BLOCK_ALL, extra = {}) {
-  return JSON.stringify({ v: 1, m, trust: [], deny: [], ...extra });
+  return JSON.stringify({ v: 1, m, trust: [], ...extra });
 }
 
 function event({ uri = '/', method = 'GET', ip = '203.0.113.50', headers = {} } = {}) {
@@ -151,10 +151,47 @@ test('skip_rules: a skipped rule never applies, whatever the switch', async () =
   assert.equal(result.uri, '/.env');
 });
 
-test('deny: a path prefix in cfg is refused', async () => {
-  const { result, lines } = await run({ keys: { cfg: cfg(BLOCK_ALL, { deny: ['/api/old-form'] }) }, ev: { uri: '/API/Old-Form/submit' } });
-  assert.ok(refused(result));
-  assert.equal(lines[0].r, 'deny');
+// The list itself is infra-shared's (edge_guard_config.tf); these names stand for each form an entry takes.
+const SCAN = ['/.', '~/', '.sql/', '.zip/', '/env.js/', 'config.js/', 'credentials.json/', '/_profiler', '/cvs/root/'];
+const scanCfg = (mode = 'block', scan = SCAN) => ({ cfg: cfg({ ...BLOCK_ALL, scan: mode }, { scan }) });
+
+test('T26 scan: a name on the list is refused wherever the path holds it, after decoding and lowercasing', async () => {
+  const uris = ['/.npmrc', '/es/.docker/config.json', '/backup.sql', '/BACKUP.ZIP', '/old/site.zip/', '/%2essh/id_rsa', '/%252essh/key',
+    '/index.html~', '/env.js', '/api/env.js', '/runtime-config.js', '/gcp-credentials.json', '/_profiler/latest', '/cvs/root', '/../../etc/hosts',
+    '/.well-known/.npmrc', '/a.zip/b'];
+  for (const uri of uris) {
+    const { result, lines } = await run({ keys: scanCfg(), ev: { uri } });
+    assert.ok(refused(result), uri);
+    assert.deepEqual([lines.length, lines[0].g, lines[0].r], [1, 'block', 'scan'], uri);
+  }
+});
+
+test('T26 scan: what the sites serve passes: installers, .well-known, page scripts, words that only look like a name', async () => {
+  const uris = ['/', '/install/windows.ps1', '/install/macos.sh', '/release.json', '/.well-known/security.txt', '/.well-known/web-analytics-installation.json',
+    '/es/.well-known/x', '/_next/static/chunks/03ecf6fenv.js', '/_next/static/chunks/2329.172230001041c4ec.js', '/configuracion', '/envios', '/cvs',
+    '/descargas/autoevaluacion.xlsx', '/sitemap.xml', '/actuators', '/sql/', '/zip', '/a/./b', '/a/b/../c', '/precios.html', '/site.webmanifest'];
+  for (const uri of uris) {
+    const { result, lines } = await run({ keys: scanCfg(), ev: { uri } });
+    assert.equal(result.uri, uri);
+    assert.deepEqual(lines, [], uri);
+  }
+});
+
+test('T26 scan: log records it, and no switch, no list or an empty list refuses nothing', async () => {
+  let { result, lines } = await run({ keys: scanCfg('log'), ev: { uri: '/backup.sql' } });
+  assert.equal(result.headers['x-guard-signals'].value, 'scan');
+  assert.deepEqual([lines[0].g, lines[0].r], ['would', 'scan']);
+  // The guard's release and the store's list land at different times: either alone does nothing.
+  for (const keys of [{ cfg: cfg(BLOCK_ALL, { scan: SCAN }) }, { cfg: cfg({ ...BLOCK_ALL, scan: 'block' }) }, scanCfg('block', [])]) {
+    ({ result, lines } = await run({ keys, ev: { uri: '/backup.sql' } }));
+    assert.equal(result.uri, '/backup.sql');
+    assert.deepEqual(lines, []);
+  }
+  // A path both rules know is the probe rule's, which the ban job counts; a trusted address passes.
+  ({ lines } = await run({ keys: scanCfg(), ev: { uri: '/.env' } }));
+  assert.equal(lines[0].r, 'probe');
+  ({ result } = await run({ keys: { cfg: cfg({ ...BLOCK_ALL, scan: 'block' }, { scan: SCAN, trust: ['203.0.113.50/32'] }) }, ev: { uri: '/backup.sql' } }));
+  assert.equal(result.uri, '/backup.sql');
 });
 
 test('T12, T21: an unreadable store keeps a public site open but probes are still refused', async () => {
