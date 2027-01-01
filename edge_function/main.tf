@@ -28,7 +28,8 @@ locals {
   patterns       = module.edge_rules.path_patterns
 
   # Two functions with the same version run the same guard: nobody raises a number by hand.
-  guard_version = substr(sha256(join("\n", [local.guard_source, local.wrapper_source, jsonencode(local.patterns)])), 0, 8)
+  legacy_version = substr(sha256(join("\n", [local.guard_source, local.wrapper_source, jsonencode(local.patterns)])), 0, 8)
+  guard_version  = var.profile == "current" ? local.legacy_version : substr(sha256(join("\n", [var.profile, local.profile_code, local.handler_compact])), 0, 8)
 
   # The patterns as one regular expression. Nearly all begin with (^|/): written once, a path is tried against
   # them only after a slash. split and join, because replace() reads a "/" as the mark of a pattern.
@@ -69,19 +70,35 @@ locals {
   )
 
   store_import = var.store_arn == null ? "var kvs = null;" : "import cf from 'cloudfront';\nvar kvs = cf.kvs();"
-  guard_part = join("\n", [
+  legacy_part = join("\n", [
     local.store_import,
     "var ${local.settings};",
     local.engine_compact,
   ])
 
-  code = local.passthrough ? local.handler_source : "${local.guard_part}\n${local.handler_compact}"
+  # Keep the legacy source byte-for-byte stable. Reuse its JSON reader, mandatory access
+  # helpers and (site only) exact path normalization without loading the six-rule engine.
+  profile_helpers = split(var.profile == "alb" ? "// The first b bits" : "// One log line:", local.guard_source)[0]
+  profile_entry   = file("${path.module}/${var.profile == "alb" ? "alb" : "site"}.js")
+  profile_text    = replace(replace("${local.profile_helpers}\n${local.profile_entry}", "/(?m)^.*// @(${local.unused_tags})\\n/", ""), "/(?m) *// @[a-z]+$/", "")
+  profile_compact = replace(replace(replace(local.profile_text, "/(?m)^[ \\t]+/", ""), "/(?m)^//[^\\n]*\\n/", ""), "/\\n\\n+/", "\n")
+  profile_settings = join(", ", compact([
+    var.profile == "site" ? "EG_CFG = ${jsonencode(var.config_key == "cfg" ? "cfg:site" : var.config_key)}" : "",
+    var.profile == "site" ? "EG_PROBE = /${local.probe}/" : "",
+    var.guard == "private" ? "EG_ALLOW = ${jsonencode("allow:${coalesce(var.private_allowlist, "missing")}")}" : "",
+    length(var.only_paths) > 0 ? "EG_ONLY = ${jsonencode(var.only_paths)}" : "",
+    var.origin_verify == null ? "" : "EG_ORIGIN = ${jsonencode(var.origin_verify)}",
+  ]))
+  profile_code = join("\n", ["var ${local.profile_settings};", local.profile_compact])
+  guard_part   = var.profile == "current" ? local.legacy_part : "${local.store_import}\nvar EG_VERSION = ${jsonencode(local.guard_version)};\n${local.profile_code}"
+  code         = local.passthrough ? local.handler_source : "${local.guard_part}\n${local.handler_compact}"
 
   # Bytes, not characters: base64 without padding has exactly ceil(4n/3) characters for n bytes.
   code_bytes       = floor(length(replace(base64encode(local.code), "=", "")) * 3 / 4)
   guard_part_bytes = floor(length(replace(base64encode(local.guard_part), "=", "")) * 3 / 4)
 
-  comment = local.passthrough ? var.comment : substr(trimsuffix("edge guard ${local.guard_version} ${var.guard}; ${var.comment}", "; "), 0, 128)
+  profile_label = var.profile == "current" ? var.guard : "${var.profile} ${var.guard}"
+  comment       = local.passthrough ? var.comment : substr(trimsuffix("edge guard ${local.guard_version} ${local.profile_label}; ${var.comment}", "; "), 0, 128)
 }
 
 resource "aws_cloudwatch_log_group" "this" {
@@ -104,6 +121,13 @@ resource "aws_cloudfront_function" "this" {
   depends_on = [aws_cloudwatch_log_group.this]
 
   lifecycle {
+    precondition {
+      condition = var.profile == "current" || (
+        var.profile == "alb" ? (var.origin_verify != null && var.guard == "public") : (var.origin_verify == null && var.guard != "off")
+      )
+      error_message = "ALB requires a public guard with origin verification. Site requires a public or private guard without an ALB proof."
+    }
+
     precondition {
       condition     = local.code_bytes <= 10240
       error_message = "${var.name}: the rendered function is ${local.code_bytes} bytes; CloudFront's limit is 10,240. Shorten the site's logic, or move its lists to store keys."

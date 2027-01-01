@@ -43,6 +43,7 @@ module "static_site_cloudfront" {
   resource_name_prefix                     = var.resource_name_prefix
   directory_routing_function_code          = var.directory_routing_function_code
   edge_guard                               = var.edge_guard
+  edge_profile                             = var.edge_profile
   edge_store_arn                           = var.edge_store_arn
   edge_private_allowlist                   = var.edge_private_allowlist
   private_static_cache_immutable_assets    = var.private_static_cache_immutable_assets
