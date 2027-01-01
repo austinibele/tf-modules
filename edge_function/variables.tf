@@ -15,6 +15,17 @@ variable "store_arn" {
   default     = null
 }
 
+variable "profile" {
+  description = "current preserves the original renderer. site observes probes and bans. alb supplies origin proof and advisory client signals."
+  type        = string
+  default     = "current"
+
+  validation {
+    condition     = contains(["current", "site", "alb"], var.profile)
+    error_message = "profile is current, site or alb."
+  }
+}
+
 variable "guard" {
   description = "public: the guard runs, and a site with an unreadable store stays open. private: also refuses every address not on the private_allowlist list, and refuses when it can't be read. off: no checks (only_paths and origin_verify still apply)."
   type        = string

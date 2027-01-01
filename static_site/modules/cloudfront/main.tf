@@ -149,6 +149,7 @@ module "viewer_request" {
   comment           = "Viewer request routing for ${var.domain}"
   handler_code      = local.viewer_request_function_code
   guard             = var.edge_guard
+  profile           = var.edge_profile
   store_arn         = var.edge_store_arn
   private_allowlist = var.edge_private_allowlist
   tags              = var.tags

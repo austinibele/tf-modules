@@ -31,6 +31,7 @@ function jsonencode(value) {
 }
 
 export function render({
+  profile = 'current',
   guard = 'public',
   storeArn = 'arn:aws:cloudfront::000000000000:key-value-store/test',
   privateAllowlist = null,
@@ -65,6 +66,28 @@ export function render({
   const engineCompact = compact(engineKept);
   const handlerCompact = handlerSource.includes('`') ? handlerSource : compact(handlerSource);
   const storeImport = storeArn === null ? 'var kvs = null;' : "import cf from 'cloudfront';\nvar kvs = cf.kvs();";
+  if (profile !== 'current') {
+    if (!storeArn || !(profile === 'alb' ? guard === 'public' && originVerify :
+        profile === 'site' && !originVerify && (guard === 'public' || (guard === 'private' && privateAllowlist)))) {
+      throw new Error('Invalid origin profile');
+    }
+    const helpers = guardSource.split(profile === 'alb' ? '// The first b bits' : '// One log line:')[0];
+    const source = (helpers + '\n' + read(profile + '.js'))
+      .replace(new RegExp(`^.*// @(${unused.join('|')})\\n`, 'gm'), '')
+      .replace(/ *\/\/ @[a-z]+$/gm, '');
+    const profileSettings = [
+      profile === 'site' ? `EG_CFG = ${jsonencode(configKey === 'cfg' ? 'cfg:site' : configKey)}` : null,
+      profile === 'site' ? `EG_PROBE = /${probe}/` : null,
+      guard === 'private' ? `EG_ALLOW = ${jsonencode('allow:' + privateAllowlist)}` : null,
+      onlyPaths.length ? `EG_ONLY = ${jsonencode(onlyPaths)}` : null,
+      originVerify ? `EG_ORIGIN = ${jsonencode(originVerify)}` : null,
+    ].filter(Boolean).join(', ');
+    const profileCode = `var ${profileSettings};\n${compact(source)}`;
+    const version = createHash('sha256').update([profile, profileCode, handlerCompact].join('\n')).digest('hex').slice(0, 8);
+    const part = `${storeImport}\nvar EG_VERSION = "${version}";\n${profileCode}`;
+    const code = part + '\n' + handlerCompact;
+    return { code, version, passthrough: false, codeBytes: Buffer.byteLength(code), guardPartBytes: Buffer.byteLength(part) };
+  }
   const guardPart = [storeImport, `var ${settings};`, engineCompact].join('\n');
   const code = passthrough ? handlerSource : `${guardPart}\n${handlerCompact}`;
   return { code, version, passthrough, codeBytes: Buffer.byteLength(code), guardPartBytes: Buffer.byteLength(guardPart) };

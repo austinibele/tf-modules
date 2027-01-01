@@ -225,6 +225,11 @@ variable "api_origin_lambda_oac" {
   default     = false
 }
 
+variable "edge_profile" {
+  type    = string
+  default = "current"
+}
+
 variable "edge_guard" {
   description = "The edge guard in the viewer-request function: off (default; the function is exactly its code), public or private. With it on, the function code defines siteHandler(event) instead of handler(event)."
   type        = string
